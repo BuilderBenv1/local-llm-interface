@@ -1,0 +1,35 @@
+name: Research a question
+description: Fetches a page and summarises what it says.
+
+inputs:
+  url: the page to read
+  question: what you want to know
+
+nodes:
+  - id: fetch
+    kind: tool
+    title: Fetch the page
+    tool: http_request
+    output: text
+    args:
+      url: "{{url}}"
+      method: GET
+
+  - id: answer
+    kind: agent
+    title: Answer from the page
+    agent: researcher
+    needs: [fetch]
+    inputs:
+      page: fetch.text
+    max_output_tokens: 1200
+    output: text
+    prompt: |
+      Question: {{question}}
+
+      Here is the page content:
+
+      {{page}}
+
+      Answer the question using only what is on that page. Quote the wording
+      that supports your answer. If the page does not answer it, say so.

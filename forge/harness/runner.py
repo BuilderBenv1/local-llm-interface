@@ -1,0 +1,350 @@
+"""The harness: walks the graph and runs each node.
+
+Control flow lives here, in Python, and nowhere else. No model decides what
+runs next. The model's influence is confined to agent nodes (which choose tool
+calls inside a bounded loop) and branch nodes (which pick from a fixed set of
+named cases).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from forge.agents import AgentDef, builtin_agents
+from forge.harness import agent as agent_node
+from forge.harness.graph import Node, Workflow
+from forge.llm import Engine, ModelUnavailable, OllamaError
+from forge.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
+
+TEMPLATE = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
+
+
+@dataclass
+class RunState:
+    id: str
+    workflow: str
+    status: str = "running"          # running | done | failed | stopped
+    started_at: float = field(default_factory=time.time)
+    ended_at: float | None = None
+    channels: dict[str, dict[str, Any]] = field(default_factory=dict)
+    error: str = ""
+    tokens_in: int = 0
+    tokens_out: int = 0
+
+
+class EventLog:
+    """Append-only. Doubles as the replay source for the UI, so a browser that
+    connects late still sees the whole run."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._seq = 0
+        self._subscribers: list[asyncio.Queue] = []
+
+    async def emit(self, kind: str, data: dict) -> dict:
+        self._seq += 1
+        event = {"seq": self._seq, "kind": kind, "ts": time.time(), "data": data}
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event) + "\n")
+        for q in list(self._subscribers):
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                pass                      # a slow reader must not stall the run
+        return event
+
+    def replay(self, from_seq: int = 0) -> list[dict]:
+        if not self.path.exists():
+            return []
+        out = []
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue                  # a torn final line after a crash
+            if event.get("seq", 0) > from_seq:
+                out.append(event)
+        return out
+
+    def subscribe(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=2000)
+        self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue) -> None:
+        if q in self._subscribers:
+            self._subscribers.remove(q)
+
+
+class Runner:
+    def __init__(
+        self,
+        workflow: Workflow,
+        *,
+        engine: Engine,
+        tools: ToolRegistry,
+        workspace: Path,
+        run_dir: Path,
+        agents: dict[str, AgentDef] | None = None,
+        default_model: str = "",
+        context_window: int = 16384,
+        inputs: dict[str, Any] | None = None,
+    ):
+        self.wf = workflow
+        self.engine = engine
+        self.tools = tools
+        self.workspace = workspace
+        self.run_dir = run_dir
+        self.agents = {**builtin_agents(), **(agents or {})}
+        self.default_model = default_model
+        self.context_window = context_window
+        self.state = RunState(id=run_dir.name, workflow=workflow.name)
+        self.state.channels["run"] = dict(inputs or {})
+        self.log = EventLog(run_dir / "events.jsonl")
+        self._stop = False
+
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+
+    def stop(self) -> None:
+        self._stop = True
+
+    # ------------------------------------------------------------ helpers --
+    def resolve(self, node: Node, text: str) -> str:
+        """Fill {{name}} placeholders from this node's declared inputs and the
+        run's own inputs. Anything not declared is simply not visible."""
+        scope: dict[str, Any] = dict(self.state.channels.get("run", {}))
+        for local, ref in node.inputs.items():
+            source, _, channel = ref.partition(".")
+            scope[local] = self.state.channels.get(source, {}).get(channel or "text", "")
+
+        def swap(m: re.Match) -> str:
+            key = m.group(1)
+            if key in scope:
+                return str(scope[key])
+            source, _, channel = key.partition(".")
+            value = self.state.channels.get(source, {}).get(channel or "text")
+            return str(value) if value is not None else m.group(0)
+
+        return TEMPLATE.sub(swap, text)
+
+    def publish(self, node: Node, channel: str, value: Any) -> None:
+        self.state.channels.setdefault(node.id, {})[channel] = value
+
+    def tools_for(self, node: Node) -> list[Tool]:
+        return self.tools.subset(node.tools)
+
+    def _next(self) -> Node | None:
+        """Prefer a node whose model is already loaded.
+
+        Swapping models on a local machine evicts the previous one and costs
+        several seconds, so batching by model turns N reloads into one.
+        """
+        ready = self.wf.ready()
+        if not ready:
+            return None
+        loaded = getattr(self.engine, "_pinned_ctx", {})
+        for n in ready:
+            if n.kind == "agent" and self._model_for(n) in loaded:
+                return n
+        return ready[0]
+
+    def _model_for(self, node: Node) -> str:
+        if node.model:
+            return node.model
+        definition = self.agents.get(node.agent)
+        return (definition.model if definition and definition.model
+                else self.default_model)
+
+    # ---------------------------------------------------------------- run --
+    async def run(self) -> RunState:
+        await self.log.emit("run.start", {
+            "workflow": self.wf.name,
+            "nodes": [{"id": n.id, "kind": n.kind, "title": n.label}
+                      for n in self.wf.nodes],
+        })
+        try:
+            while not self.wf.finished():
+                if self._stop:
+                    self.state.status = "stopped"
+                    break
+                for n in self.wf.blocked():
+                    n.status = "skipped"
+                    n.error = "a step it depends on did not finish"
+                    await self.log.emit("node.end", {"id": n.id, "status": "skipped",
+                                                     "error": n.error})
+                node = self._next()
+                if node is None:
+                    break
+                await self._run_node(node)
+        except Exception as e:                                  # noqa: BLE001
+            self.state.status = "failed"
+            self.state.error = str(e)
+            await self.log.emit("run.error", {"message": str(e)})
+
+        if self.state.status == "running":
+            failed = [n for n in self.wf.nodes if n.status == "failed"]
+            self.state.status = "failed" if failed else "done"
+        self.state.ended_at = time.time()
+        await self.log.emit("run.end", {
+            "status": self.state.status,
+            "tokens_in": self.state.tokens_in,
+            "tokens_out": self.state.tokens_out,
+            "seconds": round((self.state.ended_at - self.state.started_at), 1),
+        })
+        (self.run_dir / "state.json").write_text(
+            json.dumps({**vars(self.state)}, indent=2, default=str), encoding="utf-8")
+        return self.state
+
+    async def _run_node(self, node: Node) -> None:
+        node.status = "running"
+        await self.log.emit("node.start", {"id": node.id, "kind": node.kind,
+                                           "title": node.label,
+                                           "model": self._model_for(node)})
+        started = time.time()
+        try:
+            handler = {
+                "agent": self._run_agent,
+                "tool": self._run_tool,
+                "branch": self._run_branch,
+                "map": self._run_map,
+                "human": self._run_human,
+                "subflow": self._run_subflow,
+            }.get(node.kind)
+            if handler is None:
+                raise RuntimeError(f"'{node.kind}' is not a node kind Forge knows.")
+            await handler(node)
+            node.status = "done"
+        except (ModelUnavailable, OllamaError) as e:
+            node.status, node.error = "failed", str(e)
+        except Exception as e:                                  # noqa: BLE001
+            node.status, node.error = "failed", str(e)
+
+        await self.log.emit("node.end", {
+            "id": node.id, "status": node.status, "error": node.error,
+            "seconds": round(time.time() - started, 1),
+        })
+
+    # ----------------------------------------------------------- handlers --
+    async def _run_agent(self, node: Node) -> None:
+        definition = self.agents.get(node.agent) or AgentDef(name=node.agent or "agent")
+        model = self._model_for(node)
+        if not model:
+            raise RuntimeError("No model is configured for this step.")
+
+        task = self.resolve(node, node.prompt)
+        ctx = ToolContext(
+            workspace=self.workspace, run_id=self.state.id,
+            emit=lambda kind, data: self.log.emit(f"node.{kind}",
+                                                  {"id": node.id, **data}),
+        )
+
+        async def on_event(kind: str, data: dict) -> None:
+            await self.log.emit(kind, {"id": node.id, **data})
+
+        def on_text(chunk: str) -> None:
+            asyncio.create_task(self.log.emit("node.text",
+                                              {"id": node.id, "t": chunk}))
+
+        result = await agent_node.run_agent(
+            self.engine, model, definition.prompt, task,
+            self.tools_for(node), ctx,
+            max_tool_calls=node.max_tool_calls,
+            min_tool_calls=node.min_tool_calls,
+            max_output_tokens=node.max_output_tokens,
+            context_window=self.context_window,
+            temperature=definition.temperature,
+            on_text=on_text, on_event=on_event,
+        )
+        self.state.tokens_in += result.prompt_tokens
+        self.state.tokens_out += result.output_tokens
+        self.publish(node, node.output, result.text)
+        self.publish(node, "tool_calls", result.tool_calls)
+
+        if result.truncated:
+            await self.log.emit("node.warning", {
+                "id": node.id,
+                "message": "The reply was cut short even after continuing. "
+                           "Raise max_output_tokens or narrow this step."})
+
+    async def _run_tool(self, node: Node) -> None:
+        tool = self.tools.get(node.tool)
+        if tool is None:
+            raise RuntimeError(f"There is no tool called '{node.tool}'.")
+        args = {k: self.resolve(node, v) if isinstance(v, str) else v
+                for k, v in node.args.items()}
+        ctx = ToolContext(
+            workspace=self.workspace, run_id=self.state.id,
+            emit=lambda kind, data: self.log.emit(f"node.{kind}",
+                                                  {"id": node.id, **data}),
+        )
+        outcome: ToolResult = await tool.run(args, ctx)
+        self.publish(node, node.output, outcome.output)
+        self.publish(node, "ok", outcome.ok)
+        self.publish(node, "data", outcome.data)
+        if not outcome.ok:
+            raise RuntimeError(outcome.error)
+
+    async def _run_branch(self, node: Node) -> None:
+        source, _, channel = node.when.partition(".")
+        value = self.state.channels.get(source, {}).get(channel or "text", "")
+        chosen = None
+        for case, target in node.cases.items():
+            if case == "*":
+                continue
+            if str(value).strip().lower() == case.strip().lower() \
+                    or case.strip().lower() in str(value).strip().lower():
+                chosen = target
+                break
+        if chosen is None:
+            chosen = node.cases.get("*")
+        # Everything the branch did not choose is skipped, along with its chain.
+        for case, target in node.cases.items():
+            if target != chosen:
+                other = self.wf.get(target)
+                if other and other.status == "pending":
+                    other.status = "skipped"
+                    await self.log.emit("node.end", {"id": target, "status": "skipped",
+                                                     "error": "not taken"})
+        self.publish(node, node.output, chosen or "")
+        await self.log.emit("node.branch", {"id": node.id, "value": str(value)[:200],
+                                            "chose": chosen})
+
+    async def _run_map(self, node: Node) -> None:
+        source, _, channel = node.over.partition(".")
+        raw = self.state.channels.get(source, {}).get(channel or "text", [])
+        if isinstance(raw, str):
+            items = [ln.strip("-• \t") for ln in raw.splitlines() if ln.strip()]
+        else:
+            items = list(raw)
+        results = []
+        for index, item in enumerate(items[:64]):        # a sane upper bound
+            self.state.channels.setdefault(node.id, {})["item"] = item
+            self.state.channels[node.id]["index"] = index
+            for target in node.body:
+                child = self.wf.get(target)
+                if child is None:
+                    continue
+                child.status = "pending"
+                await self._run_node(child)
+                results.append(self.state.channels.get(target, {}).get(child.output))
+        self.publish(node, node.output, results)
+        self.publish(node, "count", len(results))
+
+    async def _run_human(self, node: Node) -> None:
+        # Pausing for a person is a UI concern; in a headless run it is a no-op
+        # so that scheduled workflows never hang waiting for someone.
+        self.publish(node, node.output, self.resolve(node, node.prompt))
+        await self.log.emit("node.human", {"id": node.id,
+                                           "message": self.resolve(node, node.prompt)})
+
+    async def _run_subflow(self, node: Node) -> None:
+        raise RuntimeError("Sub-workflows are not available yet.")

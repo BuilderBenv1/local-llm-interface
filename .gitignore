@@ -11,3 +11,5 @@ sessions/
 .env
 .DS_Store
 Thumbs.db
+.forge/
+runs/
