@@ -573,6 +573,37 @@ with `"\n\n"`. Concatenate client-side.
 template. Quantization is reported as `"unknown"` by `/api/tags` and correctly as
 `Q4_K_M` by `/api/show`.
 
+**19.17 Prefill echo is template-dependent — NEVER blindly concatenate.** Verified on
+this machine with a nonsense prefill marker the model could not invent:
+
+| model | template | prefill `"XYZZY_ red, blue,"` returns |
+|---|---|---|
+| `llama3.1:8b` | Go | `" yellow"` — continuation only |
+| `Ornith-1.5-9B` | Jinja | `"XYZZY_ red, blue, yellow"` — **echoes the prefill** |
+| `Qwen3.8-27B` | Jinja | same as Ornith |
+
+Both primary local models echo. `accumulated += response.text` — the algorithm aider
+uses and the obvious one — would **duplicate the entire accumulated file on every
+continuation round**. A 400-line file continued three times becomes unusable garbage,
+and the corruption is silent because the fence parser still sees a well-formed file.
+
+The guard must stitch by overlap detection, never by concatenation:
+
+```python
+def stitch(accumulated: str, new: str) -> str:
+    if not accumulated:
+        return new
+    if new.startswith(accumulated):        # full echo
+        return new
+    for n in range(min(len(accumulated), len(new)), 0, -1):
+        if new.startswith(accumulated[-n:]):   # partial overlap
+            return accumulated + new[n:]
+    return accumulated + new               # no echo
+```
+
+This is correct for all three cases and requires no per-model configuration. It is
+tested against a fake server scripted to echo and to not echo.
+
 **19.16 Resume from text, never from token IDs.** Tokenization boundary drift means a
 prefix tokenized separately from its continuation puts orders of magnitude less
 probability on the correct next token. Sending a string forces re-tokenization of the
