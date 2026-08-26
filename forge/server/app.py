@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from forge import chat as chatmod
 from forge import claude_code
+from forge import discover, hub, profile as profiles, pull
 from forge import library
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
@@ -26,6 +27,19 @@ from forge.tools.base import ToolContext
 from forge.tools.registry import build_registry
 
 STATIC = Path(__file__).parent / "static"
+
+
+NL = chr(10)
+
+
+def sse(kind: str, data: dict) -> str:
+    """One server-sent-event frame."""
+    return f"event: {kind}{NL}data: {json.dumps(data)}{NL}{NL}"
+
+# Three sweeps a day: often enough to catch a model the week it lands, rare
+# enough that it is never the reason the machine is busy.
+SWEEP_EVERY = 8 * 60 * 60
+
 HOME = Path.home() / ".forge"
 RUNS = HOME / "runs"
 WORKFLOWS = Path("workflows")
@@ -46,8 +60,39 @@ def create_app() -> FastAPI:
     RUNS.mkdir(parents=True, exist_ok=True)
     WORKFLOWS.mkdir(parents=True, exist_ok=True)
 
+    @app.on_event("startup")
+    async def _startup() -> None:
+        app.state.sweeper = asyncio.create_task(_sweep())
+
+    async def _sweep() -> None:
+        """Scan Hugging Face a few times a day, in the background.
+
+        Judged by a local model, because this runs unattended and unattended
+        spending is how a nice feature becomes a bill. Asking Claude is a
+        button, never a timer.
+        """
+        while True:
+            try:
+                previous = discover.load()
+                stale = previous is None or (time.time() - previous.at) > SWEEP_EVERY
+                if stale and await engine.available():
+                    models = await engine.installed_models()
+                    judge = next((m for m in models
+                                  if "9b" in m.lower() or "8b" in m.lower()),
+                                 models[0] if models else "")
+                    if judge:
+                        await discover.scan(engine, judge=judge, limit=30)
+            except asyncio.CancelledError:
+                raise
+            except Exception:                                   # noqa: BLE001
+                pass                        # a failed sweep must not kill the loop
+            await asyncio.sleep(1800)
+
     @app.on_event("shutdown")
     async def _shutdown() -> None:
+        task = getattr(app.state, "sweeper", None)
+        if task:
+            task.cancel()
         for entry in live.values():
             entry.runner.stop()
         await engine.aclose()
@@ -492,6 +537,90 @@ def create_app() -> FastAPI:
         return StreamingResponse(stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
+
+    # ------------------------------------------------------------ models --
+    @app.get("/api/hardware")
+    async def hardware() -> dict:
+        return hub.hardware().to_dict()
+
+    @app.get("/api/discover")
+    async def discover_get() -> dict:
+        """The last scan, whenever it happened. Never blocks on a new one."""
+        found = discover.load()
+        if found is None:
+            return {"at": 0, "models": [], "hardware": hub.hardware().to_dict(),
+                    "judged_by": "", "error": ""}
+        return found.to_dict()
+
+    @app.post("/api/discover")
+    async def discover_run(payload: dict) -> dict:
+        judge = str(payload.get("judge") or "")
+        if judge and claude_code.is_claude(judge) and not claude_code.available():
+            raise HTTPException(400, "Claude Code is not installed on this machine.")
+        found = await discover.scan(
+            engine, judge=judge,
+            limit=min(int(payload.get("limit") or 24), 60),
+            query=str(payload.get("query") or ""),
+            sort=str(payload.get("sort") or "trendingScore"))
+        return found.to_dict()
+
+    @app.get("/api/profile")
+    async def profile_get(rebuild: bool = False) -> dict:
+        p = profiles.build() if rebuild else profiles.get()
+        if rebuild:
+            profiles.save(p)
+        return {"profile": p.to_dict(), "text": p.as_text(),
+                "purpose": discover.purpose()}
+
+    @app.post("/api/profile/purpose")
+    async def profile_purpose(payload: dict) -> dict:
+        text = str(payload.get("purpose") or "").strip()
+        discover.PURPOSE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        discover.PURPOSE_FILE.write_text(text, encoding="utf-8")
+        return {"ok": True, "purpose": discover.purpose()}
+
+    @app.post("/api/models/pull")
+    async def model_pull(payload: dict) -> StreamingResponse:
+        name = str(payload.get("name") or "")
+        if not pull.is_safe(name):
+            raise HTTPException(400, "That is not a valid model name.")
+
+        async def stream() -> AsyncIterator[str]:
+            queue: asyncio.Queue = asyncio.Queue()
+
+            async def on_progress(data: dict) -> None:
+                await queue.put(("progress", data))
+
+            async def work() -> None:
+                try:
+                    outcome = await pull.pull(name, on_progress=on_progress)
+                    await queue.put(("done", {"ok": outcome.ok,
+                                              "message": outcome.message}))
+                except Exception as e:                          # noqa: BLE001
+                    await queue.put(("done", {"ok": False, "message": str(e)}))
+                finally:
+                    await queue.put(("end", {}))
+
+            task = asyncio.create_task(work())
+            try:
+                while True:
+                    kind, data = await queue.get()
+                    if kind == "end":
+                        break
+                    yield sse(kind, data)
+            finally:
+                task.cancel()
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no"})
+
+    @app.post("/api/models/remove")
+    async def model_remove(payload: dict) -> dict:
+        outcome = await pull.remove(str(payload.get("name") or ""))
+        if not outcome.ok:
+            raise HTTPException(400, outcome.message)
+        return {"ok": True, "message": outcome.message}
 
     # ------------------------------------------------------------ library --
     @app.get("/api/templates")

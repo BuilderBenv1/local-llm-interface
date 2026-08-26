@@ -276,6 +276,37 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
 .tgl i{width:5px;height:5px;background:var(--dim);font-style:normal}
 .tgl[aria-pressed=true] i{background:var(--amber)}
 .hint{font-family:var(--mono);font-size:10px;color:var(--dim)}
+
+/* ── models ─────────────────────────────────────────────────────────── */
+.models{grid-area:main;display:flex;flex-direction:column;overflow:hidden}
+.rig{display:flex;align-items:center;gap:14px;padding:11px 18px;
+     border-bottom:1px solid var(--line);background:var(--panel);flex:none}
+.rig b{color:var(--hi);font-weight:600}
+.rig .mono{color:var(--lo);font-size:11.5px}
+.mlist{flex:1;overflow-y:auto;padding:14px 18px}
+.card{border:1px solid var(--line);border-left:3px solid var(--line-2);
+      background:var(--panel);margin-bottom:9px;padding:11px 13px}
+.card[data-fit=yes]{border-left-color:var(--go)}
+.card[data-fit=maybe]{border-left-color:var(--warn)}
+.card[data-fit=no]{border-left-color:var(--line-2);opacity:.62}
+.card[data-fit="too big"]{border-left-color:var(--bad);opacity:.5}
+.card[data-fit=installed]{border-left-color:var(--amber)}
+.card h3{margin:0 0 3px;font:600 13.5px/1.35 var(--ui);color:var(--hi);
+         overflow-wrap:anywhere}
+.card .line{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:6px}
+.verdict{font-family:var(--sign);font-size:9.5px;letter-spacing:.13em;
+         text-transform:uppercase;border:1px solid var(--line-2);padding:1px 6px}
+.verdict.yes{color:var(--go);border-color:var(--go)}
+.verdict.maybe{color:var(--warn);border-color:var(--warn)}
+.verdict.no{color:var(--dim)}
+.verdict.installed{color:var(--amber);border-color:var(--amber)}
+.verdict.toobig{color:var(--bad);border-color:var(--bad)}
+.card p{margin:0 0 5px;font-size:12.5px;color:var(--tx);line-height:1.5}
+.card .why{color:var(--lo)}
+.card .foot{display:flex;align-items:center;gap:10px;margin-top:8px;
+            font-family:var(--mono);font-size:10.5px;color:var(--dim)}
+.bar{flex:1;height:3px;background:var(--well);max-width:190px}
+.bar i{display:block;height:100%;background:var(--amber);width:0}
 </style>
 </head>
 <body>
@@ -285,6 +316,7 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
     <div class="mode">
       <button id="modeBuild" aria-pressed="true">Build</button>
       <button id="modeAsk" aria-pressed="false">Ask</button>
+      <button id="modeModels" aria-pressed="false">Models</button>
     </div>
     <div class="pick" id="wfPick"><span class="sign">Workflow</span>
       <select id="wfSel"></select></div>
@@ -322,6 +354,19 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
         <span class="hint" id="askHint">Enter sends · Shift+Enter newline</span>
       </div>
     </div>
+  </section>
+
+  <section class="models" id="models" hidden>
+    <div class="rig">
+      <span class="sign">This machine</span>
+      <b id="rigGpu">—</b>
+      <span class="mono" id="rigMem"></span>
+      <span class="grow"></span>
+      <span class="sign" id="scanWhen">never scanned</span>
+      <button class="btn btn-sm" id="scanBtn">Scan now</button>
+      <button class="btn btn-sm" id="scanClaudeBtn">Ask Claude to judge</button>
+    </div>
+    <div class="mlist" id="mlist"><p class="msg">No scan yet.</p></div>
   </section>
 
   <aside class="side">

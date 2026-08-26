@@ -497,18 +497,42 @@ const A = { mode: 'build', chats: [], chat: null, think: false, tools: true, bus
 
 function setMode(mode) {
   A.mode = mode;
+  const build = mode === 'build';
   const ask = mode === 'ask';
-  $('modeBuild').setAttribute('aria-pressed', String(!ask));
+  const models = mode === 'models';
+  $('modeBuild').setAttribute('aria-pressed', String(build));
   $('modeAsk').setAttribute('aria-pressed', String(ask));
-  $('main').hidden = ask;
+  $('modeModels').setAttribute('aria-pressed', String(models));
+  $('main').hidden = !build;
   $('ask').hidden = !ask;
-  $('wfPick').hidden = ask;
-  $('runBtn').hidden = ask;
-  $('newBtn').hidden = ask;
-  if (!ask) { $('railHead').textContent = 'Workflows'; loadWorkflows(); loadRuns(); return; }
+  $('models').hidden = !models;
+  $('wfPick').hidden = !build;
+  $('runBtn').hidden = !build;
+  $('newBtn').hidden = !build;
+  if (build) {
+    $('railHead').textContent = 'Workflows';
+    loadWorkflows(); loadRuns();
+    return;
+  }
+  if (models) {
+    $('railHead').textContent = 'Installed';
+    renderInstalled();
+    loadModels();
+    return;
+  }
   $('railHead').textContent = 'Chats';
   loadChats();
   $('say').focus();
+}
+
+function renderInstalled() {
+  $('wfList').innerHTML = (S.models || []).map((m) => {
+    const short = m.name.includes('/') ? m.name.split('/').pop() : m.name;
+    return `<button class="item"><span class="st done"></span>${esc(short)}
+      <span class="sub">${m.context ? `${Math.round(m.context / 1024)}k context` : ''}</span>
+      </button>`;
+  }).join('') || '<p class="msg">Nothing installed.</p>';
+  $('runList').innerHTML = '';
 }
 
 async function loadChats() {
@@ -662,8 +686,150 @@ async function send() {
   }
 }
 
+// ─── models ────────────────────────────────────────────────────────────────
+const M = { scan: null, busy: false };
+
+const ago = (t) => {
+  if (!t) return 'never scanned';
+  const mins = Math.round((Date.now() / 1000 - t) / 60);
+  if (mins < 60) return `scanned ${mins}m ago`;
+  const hrs = Math.round(mins / 60);
+  return hrs < 48 ? `scanned ${hrs}h ago` : `scanned ${Math.round(hrs / 24)}d ago`;
+};
+
+async function loadModels() {
+  const d = await api('/api/discover').catch(() => null);
+  if (!d) return;
+  M.scan = d;
+  const hw = d.hardware || {};
+  $('rigGpu').textContent = hw.gpu || 'no GPU detected';
+  $('rigMem').textContent = hw.vram_gb
+    ? `${hw.vram_gb}GB VRAM · ${hw.budget_gb}GB usable · ${hw.ram_gb}GB RAM`
+    : `${hw.ram_gb || '?'}GB RAM`;
+  $('scanWhen').textContent = d.error ? d.error : ago(d.at);
+  renderModels_();
+}
+
+function renderModels_() {
+  const list = (M.scan && M.scan.models) || [];
+  if (!list.length) {
+    $('mlist').innerHTML = `<p class="msg">No scan yet. Press Scan now — it
+      reads Hugging Face, sizes each model against your card, and judges the
+      ones that fit against what you actually build.</p>`;
+    return;
+  }
+  $('mlist').innerHTML = list.map((m) => {
+    const v = m.verdict || {};
+    const fit = v.fit || 'unknown';
+    const pick = m.pick;
+    const cls = fit === 'too big' ? 'toobig' : esc(fit);
+    return `<div class="card" data-fit="${esc(fit)}">
+      <div class="line">
+        <span class="verdict ${cls}">${esc(fit)}</span>
+        <h3>${esc(m.id)}</h3>
+      </div>
+      ${v.use ? `<p>${esc(v.use)}</p>` : ''}
+      ${v.why ? `<p class="why">${esc(v.why)}</p>` : ''}
+      <div class="foot">
+        <span>${esc(m.params || '?')}</span>
+        <span>${pick ? `${esc(pick.label)} · ${pick.size_gb}GB` : 'no fit'}</span>
+        <span>${(m.downloads || 0).toLocaleString()} pulls</span>
+        <span class="bar"><i></i></span>
+        ${pick && fit !== 'installed'
+          ? `<button class="btn btn-sm" data-pull="${esc(pick.pull)}">Install</button>`
+          : ''}
+        ${fit === 'installed'
+          ? `<button class="btn btn-sm" data-rm="${esc(m.id)}">Remove</button>` : ''}
+      </div></div>`;
+  }).join('');
+
+  document.querySelectorAll('[data-pull]').forEach((el) => {
+    el.onclick = () => installModel(el.dataset.pull, el);
+  });
+  document.querySelectorAll('[data-rm]').forEach((el) => {
+    el.onclick = () => removeModel(el.dataset.rm, el);
+  });
+}
+
+async function installModel(name, btn) {
+  const card = btn.closest('.card');
+  const bar = card.querySelector('.bar i');
+  btn.disabled = true; btn.textContent = 'Pulling';
+  try {
+    const r = await fetch('/api/models/pull', json({ name }));
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    const reader = r.body.getReader();
+    const decode = new TextDecoder();
+    const FRAME_END = String.fromCharCode(10, 10);
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decode.decode(value, { stream: true });
+      const frames = buffer.split(FRAME_END);
+      buffer = frames.pop();
+      for (const frame of frames) {
+        const kind = /^event: (.*)$/m.exec(frame)?.[1];
+        const raw = /^data: (.*)$/m.exec(frame)?.[1];
+        if (!kind || !raw) continue;
+        let d = {}; try { d = JSON.parse(raw); } catch { continue; }
+        if (kind === 'progress') { bar.style.width = `${d.percent}%`; btn.textContent = `${d.percent}%`; }
+        else if (kind === 'done') {
+          btn.textContent = d.ok ? 'Installed' : 'Failed';
+          if (!d.ok) { card.querySelector('.why').textContent = d.message; btn.disabled = false; }
+          else { bar.style.width = '100%'; await loadStatus(); }
+        }
+      }
+    }
+  } catch (e) {
+    btn.textContent = 'Failed'; btn.disabled = false;
+    $('scanWhen').textContent = e.message;
+  }
+}
+
+async function removeModel(id, btn) {
+  const installed = (S.models || []).find((m) => m.name.toLowerCase().includes(id.toLowerCase()));
+  if (!installed) return;
+  btn.disabled = true; btn.textContent = 'Removing';
+  try {
+    await api('/api/models/remove', json({ name: installed.name }));
+    btn.textContent = 'Removed';
+    await loadStatus();
+  } catch (e) {
+    btn.textContent = 'Remove'; btn.disabled = false;
+    $('scanWhen').textContent = e.message;
+  }
+}
+
+async function runScan(judge) {
+  if (M.busy) return;
+  M.busy = true;
+  const label = judge && isClaude(judge) ? 'Asking Claude' : 'Scanning';
+  $('scanBtn').disabled = true; $('scanClaudeBtn').disabled = true;
+  $('scanWhen').textContent = `${label}…`;
+  try {
+    M.scan = await api('/api/discover', json({ judge, limit: 24 }));
+    $('scanWhen').textContent = M.scan.error || ago(M.scan.at);
+    renderModels_();
+  } catch (e) {
+    $('scanWhen').textContent = e.message;
+  } finally {
+    M.busy = false;
+    $('scanBtn').disabled = false; $('scanClaudeBtn').disabled = false;
+  }
+}
+
+$('scanBtn').onclick = () => {
+  // Judged by whatever local model is selected, so the profile stays here.
+  const local = (S.models || []).map((m) => m.name);
+  const chosen = isClaude($('mdSel').value) ? local[0] : $('mdSel').value;
+  runScan(chosen || '');
+};
+$('scanClaudeBtn').onclick = () => runScan('claude:sonnet');
+
 $('modeBuild').onclick = () => setMode('build');
 $('modeAsk').onclick = () => setMode('ask');
+$('modeModels').onclick = () => setMode('models');
 $('sendBtn').onclick = send;
 $('thinkTgl').onclick = () => {
   A.think = !A.think;
