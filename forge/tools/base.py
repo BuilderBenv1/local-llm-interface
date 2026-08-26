@@ -25,9 +25,24 @@ class ToolResult:
     error: str = ""
 
     def for_model(self, cap: int = 6000) -> str:
-        """What the model sees. Truncation keeps the head and tail, because the
-        interesting parts of command output are almost always at the edges."""
-        text = self.output if self.ok else f"ERROR: {self.error}"
+        """What the model sees.
+
+        A failure MUST carry its output as well as its error line. An earlier
+        version returned only the error, so a model running a failing test
+        command saw "exit code 4" and never the line underneath saying which
+        file was missing. It spent eleven tool calls re-running the same
+        command with different flags, flying blind. The output is the part it
+        can actually act on.
+
+        Truncation keeps head and tail: the useful parts of command output are
+        almost always at the edges.
+        """
+        if self.ok:
+            text = self.output
+        elif self.output.strip():
+            text = f"FAILED: {self.error}\n\n{self.output}"
+        else:
+            text = f"FAILED: {self.error}"
         if len(text) <= cap:
             return text
         head, tail = cap // 2, cap // 2 - 200

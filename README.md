@@ -1,87 +1,148 @@
 # Forge
 
-A local, offline, Claude-Code-style build system for Ollama models.
+A local agent runtime. You define workflows, it runs them against your own
+Ollama models, and you watch it happen.
 
-**Status: design complete, implementation not started.** This repo currently contains
-the design spec and the implementation plan. No code yet.
+Everything runs on your machine. No API keys, no cloud, no per-token cost.
+
+```
+python -m forge          # opens the UI at http://127.0.0.1:8757
+```
 
 ---
 
-## The problem
+## Why this exists
 
-Driving a local model the way you drive a cloud chat model produces this:
-
-```
-User -> one huge prompt -> LLM -> 50k tokens of reasoning + code -> CUT OFF
-```
-
-Three independent causes stack, and none of them are fixed by better prompting:
-
-1. **The context window is smaller than it looks.** Ollama applies a modest default
-   `num_ctx` (4096 on a 24GB box) when the caller does not set one. A model
-   advertising 262,144 tokens runs in a 4k window.
-2. **Reasoning-tuned models spend the budget before the deliverable.** Qwen3-family
-   models think by default. Given one large task, thinking is unbounded and competes
-   with the answer for the same generation budget.
-3. **Truncation is invisible.** Ollama reports `done_reason: "length"` in the final
-   stream chunk. Naive clients discard it, so a cut-off file is indistinguishable
-   from a finished one.
-
-There is also a fourth, worse one that turned up while researching this: **Ollama
-silently truncates any oversized prompt to `num_ctx/2 + 2` tokens** and returns HTTP
-200 with `done_reason: "stop"`. Half the window, discarded, with no signal. There is
-an undocumented `truncate: false` flag that turns it into a machine-readable 400.
-
-## The approach
-
-Python owns the control flow. The model is called as a pure function that fills one
-leaf at a time.
+Pointing a local model at a big task the way you'd point a cloud chat model at
+one produces this:
 
 ```
-                    Orchestrator  (deterministic Python state machine)
-                          |
-   PLAN ---------------------------------------- structured JSON -> plan.json
-     |
-     +-- WRITE step 1 ---+
-     +-- WRITE step 2 ---+   each step: fresh minimal context
-     +-- WRITE step 3 ---+   each step: exactly one artifact
-     |                       each step: capped budget + auto-continuation
-   VERIFY ------------------ real subprocess (pytest / node --check / tsc)
-     |
-   REPAIR ------------------ bounded retries, sees only failure + one file
-     |
-   PACKAGE ----------------- zip
+you -> one huge prompt -> model -> 50k tokens of reasoning -> CUT OFF
 ```
 
-Every step's prompt is assembled fresh from a project brief, that file's contract, and
-a **symbol index of every file written so far — signatures only, never bodies**. The
-result is roughly 1,200-2,500 tokens per call whether the project has 3 files or 40.
-The transcript is never replayed. That is the whole trick.
+Forge replaces that with many small, individually bounded steps. Python owns the
+control flow; the model fills in the leaves. The result is that step 12's prompt
+is the same size as step 2's.
 
-## Why not a ReAct tool-calling agent
+## How a workflow works
 
-Because that is what most tools do, and it is what fails here. A ReAct loop works for
-Claude Code, Cline and aider because four things are true at once: a 200k-1M context
-window absorbs a monotonically growing transcript, prompt caching makes re-sending it
-free, function calling is reliable, and the model is trained for agentic restraint.
+A workflow is a graph of typed nodes in a YAML file:
 
-A Q4 9B-27B model has none of the four. **Forge is that architecture with the context
-management moved out of the model's head and into Python**, because the model cannot
-do that job itself.
-
-The evidence is direct: `little-coder` took a **9B model from 19.11% to 45.56% on
-Aider Polyglot through scaffold changes alone — same model**. Aider's own leaderboard
-has Qwen3-32B at 40.0%. The scaffold is worth more than doubling the model.
-
-## Documents
-
-| | |
+| node | what it does |
 |---|---|
-| [Design spec](docs/superpowers/specs/2026-08-25-forge-design.md) | Architecture, the guard, the context assembler, and §19 — sixteen empirically verified Ollama 0.32.x constraints, several of which contradict the public docs |
-| [Implementation plan](docs/superpowers/plans/2026-08-25-forge.md) | 24 TDD tasks. Tasks 1-8 carry complete implementations and test suites |
+| `agent` | An LLM step with tools, run in a bounded loop with isolated context |
+| `tool` | A tool called directly, no model involved. Its exit code decides pass/fail |
+| `branch` | Picks a path from a fixed set of named cases |
+| `map` | Runs a set of nodes once per item in a list |
+| `human` | Pauses for input |
 
-## Target environment
+Nodes pass data through **named channels**, never a shared transcript. That is
+the whole reason it stays flat as a run gets long — a node sees only what it
+declared it needs.
 
-Windows 11, Python 3.14, Ollama 0.32.15. Dependencies are capped at `fastapi`,
-`uvicorn`, `httpx`, `pytest`, `pytest-asyncio`. The frontend has **zero** dependencies:
-no CDN, no npm, no build step, no network egress.
+```yaml
+name: Build a small tool
+inputs:
+  goal: what the tool should do
+
+nodes:
+  - id: plan
+    kind: agent
+    agent: planner
+    prompt: |
+      Goal: {{goal}}
+      List the files needed. Do not write any code.
+
+  - id: build
+    kind: agent
+    agent: builder
+    needs: [plan]
+    inputs: { plan: plan.text }
+    tools: [read_file, write_file, edit_file, list_files, run_command]
+    max_tool_calls: 12
+    prompt: |
+      Goal: {{goal}}
+      The plan: {{plan}}
+      Create each file, then run the tests and fix what fails.
+
+  - id: test                    # deterministic: no model, exit code decides
+    kind: tool
+    tool: run_command
+    needs: [build]
+    args: { command: python -m pytest -q }
+```
+
+## What it does today
+
+Verified end to end against a local 9B model: this workflow planned, wrote four
+files, ran the tests, and the three generated tests pass under an independent
+`pytest` run.
+
+- **Web UI** — live node timeline, streaming output, tool calls as they happen,
+  workspace file browser, workflow editor, model switcher
+- **CLI** — `forge run`, `check`, `list`, `validate`
+- **Tools** — files (read/write/edit/list), allowlisted shell, HTTP
+- **Agents** — builder, researcher, planner, reviewer, writer, summariser
+- **Runs persisted** to `~/.forge/runs/<id>/` with a full event log, replayable
+
+```
+python -m forge.cli check                 # what's installed and working
+python -m forge.cli run build-tool -i "goal=a CSV to JSON converter"
+```
+
+## The guards, and why each one exists
+
+Every one of these was added because a real run failed without it — not from
+first principles.
+
+- **Never blindly concatenate a continuation.** Whether Ollama echoes an
+  assistant prefill back is template-dependent: llama3 returns only the new
+  text, qwen3 repeats everything first. Concatenating duplicates the whole file
+  every round, and the result still parses, so nothing errors.
+- **Failures carry their output, not just an error line.** An early version
+  returned `exit code 4` without pytest's message underneath. The model spent
+  eleven tool calls re-running the same command blind.
+- **`write_file` syntax-checks before writing.** The model carried JSON quote
+  escaping into a non-JSON block and wrote unparseable Python — then reported
+  success. Broken files are now refused with a precise error.
+- **`write_file` refuses to overwrite.** Small models clobber working code
+  constantly. `edit_file` refuses to touch a file this node hasn't read.
+- **Protocol examples use real names.** With placeholders like `argument_one`,
+  the model copied them verbatim as argument names.
+- **Thinking markup is stripped.** `think:false` on qwen3 injects a pre-closed
+  `<think></think>`, which small models mirror back and loop on.
+- **A stuck detector** watches for the same tool failing repeatedly and tells
+  the model to stop retrying and read the error.
+- **Shell has no shell.** Commands are argument lists against an allowlist,
+  jailed to the workspace, timed out, output capped.
+- **HTTP blocks private and loopback addresses** unless a workflow opts in.
+
+## Not built yet
+
+Triggers (cron, file-watch, webhook), MCP servers, browser automation,
+sub-workflows.
+
+## Requirements
+
+Python 3.13+, [Ollama](https://ollama.com) running locally, and one model:
+
+```
+ollama pull qwen3:8b
+pip install -r requirements.txt
+```
+
+## Layout
+
+```
+forge/
+  llm.py            Ollama engine: the guard, continuation, stitching
+  agents.py         role definitions
+  harness/
+    graph.py        workflow DAG, validation, mini-YAML reader
+    agent.py        the bounded tool loop
+    runner.py       the executor and event log
+  tools/            files, shell, http
+  server/           FastAPI + the web UI
+workflows/          your workflows
+docs/               design spec and implementation plan
+```

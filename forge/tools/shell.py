@@ -53,6 +53,11 @@ class RunCommand:
         if not raw:
             return ToolResult(False, error="No command was given.")
 
+        # `2>&1` is a no-op here - stderr is already merged into stdout - and
+        # models reach for it constantly. Strip it rather than burn a turn
+        # rejecting it.
+        raw = raw.replace("2>&1", "").strip()
+
         try:
             argv = shlex.split(raw, posix=False)
         except ValueError as e:
@@ -66,8 +71,10 @@ class RunCommand:
         for token in argv:
             if any(ch in token for ch in ("&&", "||", "|", ">", "<", ";", "`", "$(")):
                 return ToolResult(False, error=(
-                    "Shell operators such as && | > ; are not supported. "
-                    "Run one command per call."))
+                    "Pipes and redirection are not available, and are not "
+                    "needed: the full output of the command is returned to "
+                    "you already, truncated if it is very long. Run the bare "
+                    "command on its own, e.g. 'python -m pytest -q'."))
 
         exe = Path(argv[0].strip('"')).name.lower()
         exe = exe[:-4] if exe.endswith(".exe") else exe

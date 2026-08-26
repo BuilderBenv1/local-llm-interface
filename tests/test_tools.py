@@ -85,6 +85,16 @@ async def main():
         check("path escape blocked", not r.ok, r.error[:38])
 
 
+# --- failure output reaches the model ------------------------------------
+from forge.tools.base import ToolResult
+r = ToolResult(False, output="ERROR: file or directory not found: test_x.py",
+               error="'pytest' failed with exit code 4.")
+seen = r.for_model()
+check("failure keeps output", "file or directory not found" in seen, seen[:60])
+check("failure keeps error", "exit code 4" in seen)
+check("success is plain", ToolResult(True, output="5 passed").for_model() == "5 passed")
+
+
 asyncio.run(main())
 print("\nOK" if not fails else f"\n{fails} FAILURES")
 sys.exit(1 if fails else 0)

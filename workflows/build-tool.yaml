@@ -40,13 +40,24 @@ nodes:
       working code. When every file exists, run the tests with run_command and
       fix anything that fails. Report what you built when it passes.
 
+  - id: test
+    kind: tool
+    title: Run the tests
+    tool: run_command
+    needs: [build]
+    output: text
+    args:
+      command: python -m pytest -q
+      timeout: 120
+
   - id: review
     kind: agent
     title: Check it works
     agent: reviewer
-    needs: [build]
+    needs: [build, test]
     inputs:
       built: build.text
+      results: test.text
     tools: [list_files, read_file, run_command]
     max_tool_calls: 6
     min_tool_calls: 2
@@ -57,5 +68,8 @@ nodes:
       The builder reported:
       {{built}}
 
-      List the files, run the tests, and say whether the goal was met.
+      The test run produced:
+      {{results}}
+
+      List the files and read the main one. Say whether the goal was met.
       Be specific about anything missing or broken.

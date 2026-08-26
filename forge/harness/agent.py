@@ -64,6 +64,15 @@ REPEATING = (
     "That is the same call you just made, and it returned the same result. "
     "Try something different, or give your final answer.")
 
+# Exact-signature matching misses the common case: the same failing command
+# retried with slightly different flags. Counting consecutive failures of the
+# same tool catches it.
+STUCK = (
+    "{tool} has now failed {n} times in a row. Stop retrying it. Read the "
+    "error text above carefully - it says what is actually wrong. If a file "
+    "is missing, create it first. If you cannot make progress, give your "
+    "final answer describing what is incomplete.")
+
 
 @dataclass
 class AgentResult:
@@ -161,6 +170,7 @@ async def run_agent(
     last_signature: str | None = None
     repeats = 0
     nudges = 0
+    fail_streak: dict[str, int] = {}
 
     for turn in range(max_tool_calls + 1):
         forced = turn == max_tool_calls          # the landing: no tools left
