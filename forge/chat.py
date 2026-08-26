@@ -21,6 +21,7 @@ from typing import Any, Awaitable, Callable
 from forge.harness.agent import (NO_TOOLS_LEFT, STUCK, clean_reply,
                                  extract_tool_call, strip_tool_calls,
                                  _build_system)
+from forge import claude_code
 from forge.llm import Engine, estimate_tokens
 from forge.tools.base import Tool, ToolContext, ToolResult
 
@@ -48,6 +49,9 @@ class Message:
     content: str
     at: float = field(default_factory=time.time)
     tools: list[dict] = field(default_factory=list)
+    engine: str = "local"          # local | claude - never inferred, recorded
+    model: str = ""
+    cost: float = 0.0
 
 
 @dataclass
@@ -61,6 +65,7 @@ class Chat:
     messages: list[Message] = field(default_factory=list)
     summary: str = ""              # compacted older turns
     compactions: int = 0
+    claude_session: str = ""       # so a Claude turn continues the last one
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -186,6 +191,10 @@ async def send(
     if chat.title == "New chat":
         chat.title = (text.strip().splitlines()[0] or "Chat")[:60]
 
+    if claude_code.is_claude(model):
+        return await _send_claude(chat, text, model=model, tools=tools,
+                                  on_text=on_text, on_event=on_event)
+
     # Compact BEFORE sending, never after. Discovering the prompt was too big
     # by having it silently truncated is the failure we are avoiding.
     budget = context_window - max_output_tokens - 400
@@ -256,4 +265,41 @@ async def send(
     message = Message("assistant", reply, tools=used_tools)
     chat.messages.append(message)
     save(chat)
+    return message
+
+
+async def _send_claude(
+    chat: Chat,
+    text: str,
+    *,
+    model: str,
+    tools: list[Tool],
+    on_text: Callable[[str], None] | None = None,
+    on_event: Callable[[str, dict], Awaitable[None]] | None = None,
+) -> Message:
+    """A turn answered by Claude Code instead of a local model.
+
+    No compaction happens here. Claude Code keeps its own session, so the
+    transcript this project has to manage is only the local one - the two
+    engines do not share a context and are not pretending to.
+    """
+    if on_event:
+        await on_event("engine", {"engine": "claude",
+                                  "model": claude_code.alias(model)})
+
+    result = await claude_code.send(
+        text, model=model, session_id=chat.claude_session,
+        allow_tools=bool(tools), on_text=on_text)
+
+    if result.session_id:
+        chat.claude_session = result.session_id
+
+    message = Message("assistant", result.text or result.error,
+                      tools=result.tools, engine="claude",
+                      model=claude_code.alias(model), cost=result.cost_usd)
+    chat.messages.append(message)
+    save(chat)
+
+    if on_event and result.error:
+        await on_event("error", {"message": result.error})
     return message

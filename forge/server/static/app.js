@@ -29,24 +29,48 @@ async function loadStatus() {
   try {
     const s = await api('/api/status');
     if (!s.ready) {
-      $('dot').className = 'dot bad'; $('statusTx').textContent = 'offline';
-      $('runBtn').disabled = true; return;
+      $('dot').className = 'dot bad'; $('statusTx').textContent = 'no ollama';
+      $('runBtn').disabled = true;
+      S.models = []; S.claude = s.claude || { available: false, models: [] };
+      renderModels();
+      return;
     }
     $('dot').className = 'dot ok'; $('statusTx').textContent = 'ready';
     $('runBtn').disabled = false;
     S.models = s.models;
-    $('mdSel').innerHTML = s.models.map((m) => {
-      const short = m.name.includes('/') ? m.name.split('/').pop() : m.name;
-      return `<option value="${esc(m.name)}">${esc(short)}</option>`;
-    }).join('');
-    // Mid-size instruct models drive agents better locally than the biggest
-    // one: the big model is slower by more than it is better.
-    const pref = s.models.findIndex((m) => /qwen3.*(8b|9b|7b)|ornith/i.test(m.name));
-    if (pref >= 0) $('mdSel').selectedIndex = pref;
+    S.claude = s.claude || { available: false, models: [] };
+    renderModels();
   } catch {
     $('dot').className = 'dot bad'; $('statusTx').textContent = 'offline';
   }
 }
+
+function renderModels() {
+  const keep = $('mdSel').value;
+  const local = (S.models || []).map((m) => {
+    const short = m.name.includes('/') ? m.name.split('/').pop() : m.name;
+    return `<option value="${esc(m.name)}">${esc(short)}</option>`;
+  }).join('');
+  const claude = ((S.claude || {}).models || []).map((m) =>
+    `<option value="${esc(m.name)}">${esc(m.label)}</option>`).join('');
+
+  $('mdSel').innerHTML =
+    (local ? `<optgroup label="On this machine">${local}</optgroup>` : '') +
+    (claude && S.claude.available
+      ? `<optgroup label="Claude Code — leaves this machine">${claude}</optgroup>`
+      : '');
+
+  if (keep && [...$('mdSel').options].some((o) => o.value === keep)) {
+    $('mdSel').value = keep;
+    return;
+  }
+  // Mid-size instruct models drive agents better locally than the biggest
+  // one: the big model is slower by more than it is better.
+  const pref = (S.models || []).findIndex((m) => /qwen3.*(8b|9b|7b)|ornith/i.test(m.name));
+  if (pref >= 0) $('mdSel').selectedIndex = pref;
+}
+
+const isClaude = (m) => String(m || '').startsWith('claude:');
 
 // ─── workflows ─────────────────────────────────────────────────────────────
 async function loadWorkflows() {
@@ -518,21 +542,31 @@ async function openChat(id) {
   $('thread').innerHTML = '';
   if (c.summary) fold(`compacted ${c.compactions}×  ·  earlier turns kept as notes`);
   (c.messages || []).forEach((m) => {
-    const t = turn(m.role === 'user' ? 'you' : 'me');
+    const tag = m.engine === 'claude' ? `claude:${m.model || ''}` : (m.model || 'local');
+    const t = turn(m.role === 'user' ? 'you' : 'me', m.role === 'user' ? '' : tag);
     t.say.textContent = m.content;
+    if (m.cost) t.cost.textContent = `$${Number(m.cost).toFixed(4)}`;
     (m.tools || []).forEach((x) => call(t, x.tool, x.ok, x.error));
   });
   scroll();
   await loadChats();
 }
 
-function turn(who) {
+function turn(who, model) {
   const el = document.createElement('div');
   el.className = `turn ${who}`;
-  el.innerHTML = `<div class="who">${who === 'you' ? 'You' : 'Forge'}</div>
+  // Which engine answered is stated on every turn. In a tool whose whole
+  // purpose is comparing local against Claude - and keeping some work away
+  // from Claude entirely - that is not decoration.
+  const badge = who === 'me' && model
+    ? `<span class="eng ${isClaude(model) ? 'off' : 'on'}">${
+        isClaude(model) ? esc(model.slice(7)) : 'local'}</span>` : '';
+  el.innerHTML = `<div class="who">${who === 'you' ? 'You' : 'Forge'}${badge}
+    <span class="cost"></span></div>
     <div class="calls"></div><div class="say"></div>`;
   $('thread').appendChild(el);
-  return { el, say: el.querySelector('.say'), calls: el.querySelector('.calls') };
+  return { el, say: el.querySelector('.say'), calls: el.querySelector('.calls'),
+           cost: el.querySelector('.cost') };
 }
 
 function call(t, tool, ok, error) {
@@ -568,7 +602,7 @@ async function send() {
   $('say').style.height = 'auto';
   turn('you').say.textContent = text;
 
-  const me = turn('me');
+  const me = turn('me', $('mdSel').value);
   me.el.dataset.live = 'true';
   scroll();
   setBusy(true);
@@ -609,6 +643,8 @@ async function send() {
           pending.querySelector('.r').textContent = d.ok ? 'ok' : 'failed';
           if (!d.ok && d.error) pending.querySelector('.a').textContent = d.error.slice(0, 110);
           pending = null;
+        } else if (kind === 'done') {
+          if (d.cost) me.cost.textContent = `$${Number(d.cost).toFixed(4)}`;
         } else if (kind === 'error') {
           me.say.textContent = d.message || 'Something went wrong.';
           me.el.classList.add('bad');

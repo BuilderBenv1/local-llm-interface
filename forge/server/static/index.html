@@ -243,7 +243,12 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
 .turn{border-top:1px solid var(--faint);padding:13px 0}
 .turn:first-child{border-top:0}
 .turn .who{font-family:var(--sign);font-size:9.5px;letter-spacing:.14em;
-           text-transform:uppercase;color:var(--dim);margin-bottom:5px}
+           text-transform:uppercase;color:var(--dim);margin-bottom:5px;
+           display:flex;align-items:center;gap:8px}
+.eng{border:1px solid var(--line-2);padding:0 5px;letter-spacing:.1em}
+.eng.on{color:var(--go);border-color:var(--go-q)}
+.eng.off{color:var(--warn);border-color:var(--warn-q)}
+.cost{font-family:var(--mono);font-size:10px;color:var(--dim);letter-spacing:0}
 .turn.you .who{color:var(--lo)}
 .turn.me .who{color:var(--amber)}
 .turn .say{color:var(--tx);white-space:pre-wrap;overflow-wrap:anywhere;font-size:13.5px}

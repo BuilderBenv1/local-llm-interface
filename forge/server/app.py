@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from forge import chat as chatmod
+from forge import claude_code
 from forge import library
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
@@ -54,8 +55,10 @@ def create_app() -> FastAPI:
     # ------------------------------------------------------------- status --
     @app.get("/api/status")
     async def status() -> dict:
+        claude = {"available": claude_code.available(),
+                  "models": claude_code.catalogue()}
         if not await engine.available():
-            return {"ready": False,
+            return {"ready": False, "claude": claude, "models": [],
                     "message": "Ollama is not running. Start it and refresh."}
         models = await engine.installed_models()
         detail = []
@@ -66,7 +69,7 @@ def create_app() -> FastAPI:
                                "capabilities": sorted(info.capabilities)})
             except Exception:
                 detail.append({"name": m, "context": 0, "capabilities": []})
-        return {"ready": True, "models": detail,
+        return {"ready": True, "models": detail, "claude": claude,
                 "agents": [{"name": n, "description": a.description,
                             "tools": a.default_tools}
                            for n, a in library.load_agents()[0].items()],
@@ -420,13 +423,20 @@ def create_app() -> FastAPI:
         text = (payload.get("text") or "").strip()
         if not text:
             raise HTTPException(400, "Say something first.")
-        if not await engine.available():
-            raise HTTPException(503, "Ollama is not running.")
 
-        models = await engine.installed_models()
         model = payload.get("model") or c.model
-        if model not in models:
-            model = next((m for m in models if "qwen3" in m.lower()), models[0])
+        if claude_code.is_claude(model):
+            # Ollama is irrelevant to this turn, so its being down must not
+            # block it - the whole point of two engines is that one can be out.
+            if not claude_code.available():
+                raise HTTPException(503, "Claude Code is not installed on this "
+                                         "machine.")
+        else:
+            if not await engine.available():
+                raise HTTPException(503, "Ollama is not running.")
+            models = await engine.installed_models()
+            if model not in models:
+                model = next((m for m in models if "qwen3" in m.lower()), models[0])
         c.model = model
         if "think" in payload:
             c.think = bool(payload["think"])
@@ -460,7 +470,10 @@ def create_app() -> FastAPI:
                         on_event=on_event)
                     await queue.put(("done", {"tools": msg.tools,
                                               "title": c.title,
-                                              "compactions": c.compactions}))
+                                              "compactions": c.compactions,
+                                              "engine": msg.engine,
+                                              "model": msg.model,
+                                              "cost": round(msg.cost, 4)}))
                 except Exception as e:                          # noqa: BLE001
                     await queue.put(("error", {"message": str(e)}))
                 finally:
