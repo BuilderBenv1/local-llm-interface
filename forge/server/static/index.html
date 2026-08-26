@@ -226,13 +226,63 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
       font-family:var(--mono)}
 .chip:hover{border-color:var(--amber);color:var(--hi)}
 .chip b{color:var(--dim);font-weight:400;margin-left:5px}
+
+/* ── ask ──────────────────────────────────────────────────────────────
+   A conversation, machined the same way as everything else: no bubbles,
+   no rounded corners, no avatars. Turns are separated by hairlines and
+   labelled in stencil, so a long transcript still reads as a document.  */
+.mode{display:flex;border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
+.mode button{font-family:var(--sign);font-size:10.5px;letter-spacing:.14em;
+             text-transform:uppercase;padding:6px 13px;color:var(--dim);
+             background:var(--raised)}
+.mode button:hover{color:var(--tx)}
+.mode button[aria-pressed=true]{background:var(--amber);color:#140A02;font-weight:600}
+
+.ask{grid-area:main;display:flex;flex-direction:column;min-width:0;overflow:hidden}
+.thread{flex:1;overflow-y:auto;padding:16px 18px}
+.turn{border-top:1px solid var(--faint);padding:13px 0}
+.turn:first-child{border-top:0}
+.turn .who{font-family:var(--sign);font-size:9.5px;letter-spacing:.14em;
+           text-transform:uppercase;color:var(--dim);margin-bottom:5px}
+.turn.you .who{color:var(--lo)}
+.turn.me .who{color:var(--amber)}
+.turn .say{color:var(--tx);white-space:pre-wrap;overflow-wrap:anywhere;font-size:13.5px}
+.turn.you .say{color:var(--hi)}
+.turn.me[data-live=true] .say::after{content:"▍";color:var(--amber);
+  animation:blink 1s steps(2) infinite}
+.turn .calls{margin:7px 0 0}
+.turn.bad .say{color:var(--bad)}
+.fold{display:flex;align-items:center;gap:9px;margin:14px 0;color:var(--dim)}
+.fold::before,.fold::after{content:"";flex:1;height:1px;background:var(--line)}
+.fold span{font-family:var(--sign);font-size:9px;letter-spacing:.14em;
+           text-transform:uppercase}
+
+.composer{border-top:1px solid var(--line);background:var(--panel);padding:10px 14px 12px}
+.composer .box{display:flex;gap:9px;align-items:flex-end}
+.composer textarea{flex:1;background:var(--sunken);border:1px solid var(--line);
+  padding:9px 11px;color:var(--hi);font:13.5px/1.5 var(--ui);resize:none;
+  min-height:42px;max-height:190px;border-radius:var(--r)}
+.composer textarea:focus{outline:none;border-color:var(--line-2)}
+.composer .opts{display:flex;align-items:center;gap:9px;margin-top:8px}
+.tgl{display:flex;align-items:center;gap:6px;font-family:var(--sign);font-size:9.5px;
+     letter-spacing:.12em;text-transform:uppercase;color:var(--dim);
+     border:1px solid var(--line);padding:3px 9px;border-radius:var(--r)}
+.tgl[aria-pressed=true]{border-color:var(--amber);color:var(--amber-hi)}
+.tgl i{width:5px;height:5px;background:var(--dim);font-style:normal}
+.tgl[aria-pressed=true] i{background:var(--amber)}
+.hint{font-family:var(--mono);font-size:10px;color:var(--dim)}
 </style>
 </head>
 <body>
 <div class="app">
   <header class="top">
     <span class="logo">FOR<i>GE</i></span>
-    <div class="pick"><span class="sign">Workflow</span><select id="wfSel"></select></div>
+    <div class="mode">
+      <button id="modeBuild" aria-pressed="true">Build</button>
+      <button id="modeAsk" aria-pressed="false">Ask</button>
+    </div>
+    <div class="pick" id="wfPick"><span class="sign">Workflow</span>
+      <select id="wfSel"></select></div>
     <div class="pick"><span class="sign">Model</span><select id="mdSel"></select></div>
     <span class="grow"></span>
     <span class="dot" id="dot"></span>
@@ -242,7 +292,7 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
   </header>
 
   <nav class="rail">
-    <span class="sign">Workflows</span>
+    <span class="sign" id="railHead">Workflows</span>
     <div id="wfList"></div>
     <button class="btn btn-sm" id="newBtn" style="width:100%;margin:8px 0 4px">
       New from template</button>
@@ -251,6 +301,23 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
   </nav>
 
   <main class="main" id="main"></main>
+
+  <section class="ask" id="ask" hidden>
+    <div class="thread" id="thread"></div>
+    <div class="composer">
+      <div class="box">
+        <textarea id="say" rows="1" placeholder="Ask anything. It runs on your machine."
+                  spellcheck="false"></textarea>
+        <button class="btn btn-go" id="sendBtn">Send</button>
+      </div>
+      <div class="opts">
+        <button class="tgl" id="thinkTgl" aria-pressed="false"><i></i>Think</button>
+        <button class="tgl" id="toolTgl" aria-pressed="true"><i></i>Tools</button>
+        <span class="grow"></span>
+        <span class="hint" id="askHint">Enter sends · Shift+Enter newline</span>
+      </div>
+    </div>
+  </section>
 
   <aside class="side">
     <div class="tabs" role="tablist">

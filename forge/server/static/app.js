@@ -267,6 +267,12 @@ function handle(ev) {
       n.el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       break;
     }
+    case 'node.text.reset': {
+      // That turn was a tool call, not output. Drop what it streamed.
+      const n = S.nodes.get(d.id); if (!n) break;
+      n.textNode.data = '';
+      break;
+    }
     case 'node.text': {
       const n = S.nodes.get(d.id); if (!n) break;
       n.textNode.appendData(d.t);
@@ -460,6 +466,186 @@ $('wfSel').onchange = () => selectWorkflow($('wfSel').value);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !S.active) $('runBtn').click();
   if (e.key === '.' && e.ctrlKey && S.active) $('stopBtn').click();
+});
+
+// ─── ask ───────────────────────────────────────────────────────────────────
+const A = { mode: 'build', chats: [], chat: null, think: false, tools: true, busy: false };
+
+function setMode(mode) {
+  A.mode = mode;
+  const ask = mode === 'ask';
+  $('modeBuild').setAttribute('aria-pressed', String(!ask));
+  $('modeAsk').setAttribute('aria-pressed', String(ask));
+  $('main').hidden = ask;
+  $('ask').hidden = !ask;
+  $('wfPick').hidden = ask;
+  $('runBtn').hidden = ask;
+  $('newBtn').hidden = ask;
+  if (!ask) { $('railHead').textContent = 'Workflows'; loadWorkflows(); loadRuns(); return; }
+  $('railHead').textContent = 'Chats';
+  loadChats();
+  $('say').focus();
+}
+
+async function loadChats() {
+  A.chats = await api('/api/chats').catch(() => []);
+  $('wfList').innerHTML = `
+    <button class="btn btn-sm" id="newChatBtn" style="width:100%;margin:2px 0 8px">
+      New chat</button>` + A.chats.map((c) => `
+    <button class="item" data-chat="${esc(c.id)}" aria-current="${c.id === A.chat}">
+      ${esc(c.title)}<span class="sub">${c.messages} messages</span></button>`).join('');
+  $('newChatBtn').onclick = newChat;
+  document.querySelectorAll('[data-chat]').forEach((el) => {
+    el.onclick = () => openChat(el.dataset.chat);
+  });
+  $('runList').innerHTML = '';
+}
+
+async function newChat() {
+  const c = await api('/api/chats', json({ model: $('mdSel').value, think: A.think }));
+  A.chat = c.id;
+  $('thread').innerHTML = '';
+  await loadChats();
+  $('say').focus();
+}
+
+async function openChat(id) {
+  const c = await api(`/api/chats/${id}`);
+  A.chat = id;
+  A.think = !!c.think;
+  $('thinkTgl').setAttribute('aria-pressed', String(A.think));
+  if (c.model) $('mdSel').value = c.model;
+  $('thread').innerHTML = '';
+  if (c.summary) fold(`compacted ${c.compactions}×  ·  earlier turns kept as notes`);
+  (c.messages || []).forEach((m) => {
+    const t = turn(m.role === 'user' ? 'you' : 'me');
+    t.say.textContent = m.content;
+    (m.tools || []).forEach((x) => call(t, x.tool, x.ok, x.error));
+  });
+  scroll();
+  await loadChats();
+}
+
+function turn(who) {
+  const el = document.createElement('div');
+  el.className = `turn ${who}`;
+  el.innerHTML = `<div class="who">${who === 'you' ? 'You' : 'Forge'}</div>
+    <div class="calls"></div><div class="say"></div>`;
+  $('thread').appendChild(el);
+  return { el, say: el.querySelector('.say'), calls: el.querySelector('.calls') };
+}
+
+function call(t, tool, ok, error) {
+  const row = document.createElement('div');
+  row.className = `call ${ok === null ? '' : ok ? 'ok' : 'no'}`;
+  row.innerHTML = `<span class="n">${esc(tool)}</span>
+    <span class="a">${esc(error || '')}</span>
+    <span class="r">${ok === null ? '…' : ok ? 'ok' : 'failed'}</span>`;
+  t.calls.appendChild(row);
+  return row;
+}
+
+function fold(text) {
+  const el = document.createElement('div');
+  el.className = 'fold';
+  el.innerHTML = `<span>${esc(text)}</span>`;
+  $('thread').appendChild(el);
+}
+
+const scroll = () => { $('thread').scrollTop = $('thread').scrollHeight; };
+
+function setBusy(on) {
+  A.busy = on;
+  $('sendBtn').disabled = on;
+  $('sendBtn').textContent = on ? 'Thinking' : 'Send';
+}
+
+async function send() {
+  const text = $('say').value.trim();
+  if (!text || A.busy) return;
+  if (!A.chat) await newChat();
+  $('say').value = '';
+  $('say').style.height = 'auto';
+  turn('you').say.textContent = text;
+
+  const me = turn('me');
+  me.el.dataset.live = 'true';
+  scroll();
+  setBusy(true);
+
+  let pending = null;
+  try {
+    const r = await fetch(`/api/chats/${A.chat}/send`, json({
+      text, think: A.think, tools: A.tools,
+      model: $('mdSel').value, context: S.ctx,
+    }));
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+
+    // Server-sent events over POST, so this is read by hand rather than with
+    // EventSource. Frames are split on the blank line that terminates each one.
+    const reader = r.body.getReader();
+    const decode = new TextDecoder();
+    const FRAME_END = String.fromCharCode(10, 10);
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decode.decode(value, { stream: true });
+      const frames = buffer.split(FRAME_END);
+      buffer = frames.pop();
+      for (const frame of frames) {
+        const kind = /^event: (.*)$/m.exec(frame)?.[1];
+        const raw = /^data: (.*)$/m.exec(frame)?.[1];
+        if (!kind || !raw) continue;
+        let d = {};
+        try { d = JSON.parse(raw); } catch { continue; }
+
+        if (kind === 'text') { me.say.textContent += d.t; scroll(); }
+        else if (kind === 'text.reset') me.say.textContent = '';
+        else if (kind === 'compacting') fold('compacting — folding older turns into notes');
+        else if (kind === 'tool.start') { pending = call(me, d.tool, null, ''); scroll(); }
+        else if (kind === 'tool.done' && pending) {
+          pending.className = `call ${d.ok ? 'ok' : 'no'}`;
+          pending.querySelector('.r').textContent = d.ok ? 'ok' : 'failed';
+          if (!d.ok && d.error) pending.querySelector('.a').textContent = d.error.slice(0, 110);
+          pending = null;
+        } else if (kind === 'error') {
+          me.say.textContent = d.message || 'Something went wrong.';
+          me.el.classList.add('bad');
+        }
+      }
+    }
+  } catch (e) {
+    me.say.textContent = e.message;
+  } finally {
+    delete me.el.dataset.live;
+    setBusy(false);
+    scroll();
+    loadChats();
+    $('say').focus();
+  }
+}
+
+$('modeBuild').onclick = () => setMode('build');
+$('modeAsk').onclick = () => setMode('ask');
+$('sendBtn').onclick = send;
+$('thinkTgl').onclick = () => {
+  A.think = !A.think;
+  $('thinkTgl').setAttribute('aria-pressed', String(A.think));
+  $('askHint').textContent = A.think
+    ? 'Reasoning on — slower, better on hard problems'
+    : 'Enter sends · Shift+Enter newline';
+};
+$('toolTgl').onclick = () => {
+  A.tools = !A.tools;
+  $('toolTgl').setAttribute('aria-pressed', String(A.tools));
+};
+$('say').addEventListener('input', (e) => {
+  e.target.style.height = 'auto';
+  e.target.style.height = `${Math.min(e.target.scrollHeight, 190)}px`;
+});
+$('say').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
 });
 
 (async function start() {
