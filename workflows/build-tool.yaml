@@ -1,5 +1,6 @@
-name: Build a small tool
-description: Plans, builds and tests a small Python command-line tool.
+name: Python tool
+description: Plans, writes and tests a small Python command-line tool.
+category: Build
 
 inputs:
   goal: what the tool should do
@@ -15,8 +16,7 @@ nodes:
 
       List the files needed for a small Python command line tool that does this.
       For each file give the path and one sentence on what it contains.
-      Keep it to at most four files. Include a tests file.
-      Do not write any code.
+      At most four files, including one tests file. Do not write any code.
 
   - id: build
     kind: agent
@@ -26,7 +26,7 @@ nodes:
     inputs:
       plan: plan.text
     tools: [read_file, write_file, edit_file, list_files, run_command]
-    max_tool_calls: 12
+    max_tool_calls: 14
     min_tool_calls: 3
     max_output_tokens: 3000
     output: text
@@ -36,9 +36,9 @@ nodes:
       The plan:
       {{plan}}
 
-      Create each file with write_file, one call at a time. Write complete,
-      working code. When every file exists, run the tests with run_command and
-      fix anything that fails. Report what you built when it passes.
+      Write every file first, one write_file call at a time. Only once all of
+      them exist, run the tests with run_command and fix what fails.
+      Report what you built.
 
   - id: test
     kind: tool
@@ -48,28 +48,4 @@ nodes:
     output: text
     args:
       command: python -m pytest -q
-      timeout: 120
-
-  - id: review
-    kind: agent
-    title: Check it works
-    agent: reviewer
-    needs: [build, test]
-    inputs:
-      built: build.text
-      results: test.text
-    tools: [list_files, read_file, run_command]
-    max_tool_calls: 6
-    min_tool_calls: 2
-    output: text
-    prompt: |
-      The goal was: {{goal}}
-
-      The builder reported:
-      {{built}}
-
-      The test run produced:
-      {{results}}
-
-      List the files and read the main one. Say whether the goal was met.
-      Be specific about anything missing or broken.
+      timeout: 180

@@ -1,0 +1,58 @@
+name: API integration
+description: Reads an API's docs and writes a tested Python client for it.
+category: Build
+
+inputs:
+  docs_url: URL of the API documentation
+  goal: which endpoints you need and what for
+
+nodes:
+  - id: study
+    kind: agent
+    title: Read the docs
+    agent: researcher
+    tools: [http_request]
+    max_tool_calls: 4
+    min_tool_calls: 1
+    max_output_tokens: 1800
+    output: text
+    prompt: |
+      Fetch {{docs_url}} and work out what is needed for: {{goal}}
+
+      Report only: base URL, how authentication works, and for each endpoint
+      you need - method, path, required parameters, and the response shape.
+      Quote the docs where you can. Do not invent an endpoint.
+
+  - id: build
+    kind: agent
+    title: Write the client
+    agent: builder
+    needs: [study]
+    inputs:
+      spec: study.text
+    tools: [read_file, write_file, edit_file, list_files, run_command]
+    max_tool_calls: 12
+    min_tool_calls: 2
+    max_output_tokens: 3000
+    output: text
+    prompt: |
+      Goal: {{goal}}
+
+      What the documentation says:
+      {{spec}}
+
+      Write client.py using only the standard library plus httpx, with one
+      function per endpoint and type hints throughout. Read the key from an
+      environment variable - never hard-code a secret. Then write test_client.py
+      testing request building and response parsing with httpx.MockTransport,
+      so the tests make no network calls. Run them and fix what fails.
+
+  - id: test
+    kind: tool
+    title: Run the tests
+    tool: run_command
+    needs: [build]
+    output: text
+    args:
+      command: python -m pytest -q
+      timeout: 180

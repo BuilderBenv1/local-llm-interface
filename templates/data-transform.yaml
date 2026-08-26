@@ -1,0 +1,35 @@
+name: Data transform
+description: Builds a tested script that reshapes a data file.
+category: Build
+
+inputs:
+  goal: what the transform should do, and the input and output formats
+
+nodes:
+  - id: build
+    kind: agent
+    title: Write the transform
+    agent: builder
+    tools: [read_file, write_file, edit_file, list_files, run_command]
+    max_tool_calls: 14
+    min_tool_calls: 3
+    max_output_tokens: 3000
+    output: text
+    prompt: |
+      Build this: {{goal}}
+
+      Write transform.py that reads from a path given on the command line and
+      writes the result to another. Handle a missing file and a malformed row
+      without crashing. Then write a small sample input file and test_transform.py
+      covering the happy path, an empty input, and one malformed row.
+      Run the tests and fix what fails.
+
+  - id: test
+    kind: tool
+    title: Run the tests
+    tool: run_command
+    needs: [build]
+    output: text
+    args:
+      command: python -m pytest -q
+      timeout: 180

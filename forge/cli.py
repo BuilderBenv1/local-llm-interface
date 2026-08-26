@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from forge.agents import builtin_agents
+from forge.library import load_agents
 from forge.harness.graph import WorkflowError, from_dict, load
 from forge.harness.runner import Runner
 from forge.llm import Engine
@@ -163,7 +163,7 @@ async def cmd_check(args: argparse.Namespace) -> int:
         except Exception:
             print(f"  {m}  {DIM}(details unavailable){RESET}")
     print(f"\n{BOLD}Agents{RESET}")
-    for name, a in builtin_agents().items():
+    for name, a in load_agents()[0].items():
         print(f"  {name:<12} {DIM}{a.description}{RESET}")
     from forge.tools.registry import build_registry as _b
     print(f"\n{BOLD}Tools{RESET}")

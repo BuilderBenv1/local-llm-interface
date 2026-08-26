@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from forge.agents import AgentDef, builtin_agents
+from forge.agents import AgentDef
+from forge.library import load_agents
 from forge.harness import agent as agent_node
 from forge.harness.graph import Node, Workflow
 from forge.llm import Engine, ModelUnavailable, OllamaError
@@ -103,7 +104,7 @@ class Runner:
         self.tools = tools
         self.workspace = workspace
         self.run_dir = run_dir
-        self.agents = {**builtin_agents(), **(agents or {})}
+        self.agents = {**load_agents()[0], **(agents or {})}
         self.default_model = default_model
         self.context_window = context_window
         self.state = RunState(id=run_dir.name, workflow=workflow.name)

@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from forge.agents import builtin_agents
+from forge import library
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
 from forge.llm import Engine
@@ -65,8 +65,9 @@ def create_app() -> FastAPI:
             except Exception:
                 detail.append({"name": m, "context": 0, "capabilities": []})
         return {"ready": True, "models": detail,
-                "agents": [{"name": n, "description": a.description}
-                           for n, a in builtin_agents().items()],
+                "agents": [{"name": n, "description": a.description,
+                            "tools": a.default_tools}
+                           for n, a in library.load_agents()[0].items()],
                 "tools": build_registry(Path(".")).names()}
 
     # ---------------------------------------------------------- workflows --
@@ -184,6 +185,10 @@ def create_app() -> FastAPI:
             finally:
                 live.pop(run_id, None)
 
+        library.record_run(wid, payload.get("inputs") or {}, model)
+        if payload.get("preset"):
+            library.touch_preset(str(payload["preset"]))
+
         task = asyncio.create_task(go())
         live[run_id] = Live(run_id, runner, task)
         return {"id": run_id, "model": model, "workflow": wf.name}
@@ -287,6 +292,75 @@ def create_app() -> FastAPI:
         if not d.exists():
             raise HTTPException(404, "No such run.")
         return d
+
+    # ------------------------------------------------------------ library --
+    @app.get("/api/templates")
+    async def templates() -> list[dict]:
+        return [{"id": t.id, "name": t.name, "description": t.description,
+                 "category": t.category, "nodes": t.nodes}
+                for t in library.load_templates()]
+
+    @app.post("/api/workflows/from-template")
+    async def from_template(payload: dict) -> dict:
+        tid = payload.get("template", "")
+        template = next((t for t in library.load_templates() if t.id == tid), None)
+        if template is None:
+            raise HTTPException(404, "No such template.")
+        wid = payload.get("id") or tid
+        path = _workflow_path(wid)
+        n = 2
+        while path.exists():
+            path = _workflow_path(f"{wid}-{n}")
+            n += 1
+        path.write_text(template.source, encoding="utf-8")
+        return {"id": path.stem}
+
+    @app.get("/api/agents")
+    async def agents_list() -> dict:
+        loaded, problems = library.load_agents()
+        return {"agents": [{"name": n, "description": a.description,
+                            "prompt": a.prompt, "temperature": a.temperature,
+                            "model": a.model, "tools": a.default_tools,
+                            "builtin": not (Path("agents") / f"{n}.yaml").exists()}
+                           for n, a in loaded.items()],
+                "problems": problems}
+
+    @app.post("/api/agents")
+    async def agent_save(payload: dict) -> dict:
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            raise HTTPException(400, "An agent needs a name.")
+        if not str(payload.get("prompt") or "").strip():
+            raise HTTPException(400, "An agent needs a prompt.")
+        path = library.save_agent(name, payload)
+        return {"ok": True, "file": path.name}
+
+    @app.get("/api/presets")
+    async def presets(workflow: str = "") -> list[dict]:
+        return [vars(p) for p in library.load_presets(workflow or None)]
+
+    @app.post("/api/presets")
+    async def preset_save(payload: dict) -> dict:
+        p = library.save_preset(payload.get("workflow", ""),
+                                payload.get("name", "Preset"),
+                                payload.get("inputs") or {},
+                                payload.get("model", ""))
+        return vars(p)
+
+    @app.delete("/api/presets/{pid}")
+    async def preset_delete(pid: str) -> dict:
+        library.delete_preset(pid)
+        return {"ok": True}
+
+    @app.get("/api/usage")
+    async def usage() -> dict:
+        counts = library.all_usage()
+        return {w: {"count": v.get("count", 0), "last": v.get("last", 0)}
+                for w, v in counts.items()}
+
+    @app.get("/api/suggestion/{wid}")
+    async def suggestion(wid: str) -> dict:
+        return library.suggestion_for(wid) or {}
 
     # ------------------------------------------------------------- static --
     @app.get("/")

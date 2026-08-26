@@ -1,0 +1,45 @@
+name: Research brief
+description: Reads several pages and writes a short sourced brief.
+category: Research
+
+inputs:
+  question: what you want to know
+  urls: comma separated list of pages to read
+
+nodes:
+  - id: gather
+    kind: agent
+    title: Read the sources
+    agent: researcher
+    tools: [http_request]
+    max_tool_calls: 6
+    min_tool_calls: 1
+    max_output_tokens: 2400
+    output: text
+    prompt: |
+      Question: {{question}}
+
+      Read each of these pages with http_request: {{urls}}
+
+      For each one, note what it actually says that bears on the question, with
+      the URL beside each point. Where two sources disagree, say so. Where the
+      question is not addressed, say that rather than filling the gap.
+
+  - id: brief
+    kind: agent
+    title: Write the brief
+    agent: writer
+    needs: [gather]
+    inputs:
+      findings: gather.text
+    max_output_tokens: 2000
+    output: text
+    prompt: |
+      Question: {{question}}
+
+      Findings:
+      {{findings}}
+
+      Write a brief: a two sentence answer, then What we know, then What is
+      unclear, then Sources as a list of URLs. Keep every claim traceable to
+      the findings. Do not add anything that is not there.

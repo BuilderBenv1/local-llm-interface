@@ -1,0 +1,24 @@
+name: Review a codebase
+description: Reads a folder of code and reports concrete problems.
+category: Review
+
+inputs:
+  path: folder to review, relative to the workspace
+  focus: what to look for, e.g. security, error handling, dead code
+
+nodes:
+  - id: survey
+    kind: agent
+    title: Survey the code
+    agent: reviewer
+    tools: [list_files, read_file]
+    max_tool_calls: 12
+    min_tool_calls: 2
+    max_output_tokens: 2400
+    output: text
+    prompt: |
+      Review the code under {{path}}, looking for: {{focus}}
+
+      List the files first, then read the ones that matter. For each problem
+      give the file, roughly where, what is wrong, and why it matters.
+      Concrete findings only - no general advice. If you find nothing, say so.
