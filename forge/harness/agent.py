@@ -212,6 +212,11 @@ async def run_agent(
             return result
 
         name, args = call
+        # This turn was a tool call, not an answer, and its tokens have already
+        # been streamed. Tell the UI to drop them, or the user watches raw
+        # tool-call syntax type itself out before the step's real output.
+        if on_event:
+            await on_event("node.text.reset", {})
         tool = by_name.get(name)
         messages.append({"role": "assistant", "content": reply})
 

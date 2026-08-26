@@ -36,6 +36,14 @@ class RunState:
     error: str = ""
     tokens_in: int = 0
     tokens_out: int = 0
+    # Everything below exists so a run can be picked up again after the process
+    # that was running it goes away. A run held only in memory is a run you lose.
+    workflow_id: str = ""            # the yaml this came from
+    model: str = ""
+    context_window: int = 16384
+    inputs: dict[str, Any] = field(default_factory=dict)
+    nodes: dict[str, dict[str, str]] = field(default_factory=dict)
+    resumed: int = 0
 
 
 class EventLog:
@@ -98,6 +106,7 @@ class Runner:
         default_model: str = "",
         context_window: int = 16384,
         inputs: dict[str, Any] | None = None,
+        workflow_id: str = "",
     ):
         self.wf = workflow
         self.engine = engine
@@ -107,7 +116,10 @@ class Runner:
         self.agents = {**load_agents()[0], **(agents or {})}
         self.default_model = default_model
         self.context_window = context_window
-        self.state = RunState(id=run_dir.name, workflow=workflow.name)
+        self.state = RunState(id=run_dir.name, workflow=workflow.name,
+                              workflow_id=workflow_id, model=default_model,
+                              context_window=context_window,
+                              inputs=dict(inputs or {}))
         self.state.channels["run"] = dict(inputs or {})
         self.log = EventLog(run_dir / "events.jsonl")
         self._stop = False
@@ -117,6 +129,51 @@ class Runner:
 
     def stop(self) -> None:
         self._stop = True
+
+    # ------------------------------------------------------------ resume --
+    def _save_state(self) -> None:
+        """Checkpoint to disk.
+
+        Called after every node rather than only at the end, because the state
+        that matters is the state of a run that did not reach the end. A run
+        held only in memory dies silently with its process and leaves a
+        directory that looks, forever, like it is still going.
+        """
+        self.state.nodes = {n.id: {"status": n.status, "error": n.error}
+                            for n in self.wf.nodes}
+        payload = json.dumps({**vars(self.state)}, indent=2, default=str)
+        tmp = self.run_dir / "state.tmp"
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(self.run_dir / "state.json")
+
+    def restore(self, saved: dict) -> None:
+        """Rebuild in-memory state from a checkpoint so the run can continue.
+
+        Work that finished stays finished. Work that failed, or was still in
+        flight when the process died, goes back to pending so it is attempted
+        again - resuming into the same failure would be pointless. A step
+        skipped because a branch was not taken stays skipped; that was a
+        decision, not a casualty.
+        """
+        self.state.channels = saved.get("channels") or {"run": dict(self.state.inputs)}
+        self.state.tokens_in = int(saved.get("tokens_in") or 0)
+        self.state.tokens_out = int(saved.get("tokens_out") or 0)
+        self.state.started_at = float(saved.get("started_at") or self.state.started_at)
+        self.state.resumed = int(saved.get("resumed") or 0) + 1
+        self.state.status = "running"
+        self.state.ended_at = None
+        self.state.error = ""
+
+        for node in self.wf.nodes:
+            record = (saved.get("nodes") or {}).get(node.id) or {}
+            status = record.get("status", "pending")
+            error = record.get("error", "") or ""
+            if status == "done":
+                node.status, node.error = "done", ""
+            elif status == "skipped" and error == "not taken":
+                node.status, node.error = "skipped", error
+            else:
+                node.status, node.error = "pending", ""
 
     # ------------------------------------------------------------ helpers --
     def resolve(self, node: Node, text: str) -> str:
@@ -171,7 +228,9 @@ class Runner:
             "workflow": self.wf.name,
             "nodes": [{"id": n.id, "kind": n.kind, "title": n.label}
                       for n in self.wf.nodes],
+            "resumed": self.state.resumed,
         })
+        self._save_state()
         try:
             while not self.wf.finished():
                 if self._stop:
@@ -201,8 +260,7 @@ class Runner:
             "tokens_out": self.state.tokens_out,
             "seconds": round((self.state.ended_at - self.state.started_at), 1),
         })
-        (self.run_dir / "state.json").write_text(
-            json.dumps({**vars(self.state)}, indent=2, default=str), encoding="utf-8")
+        self._save_state()
         return self.state
 
     async def _run_node(self, node: Node) -> None:
@@ -233,6 +291,7 @@ class Runner:
             "id": node.id, "status": node.status, "error": node.error,
             "seconds": round(time.time() - started, 1),
         })
+        self._save_state()
 
     # ----------------------------------------------------------- handlers --
     async def _run_agent(self, node: Node) -> None:

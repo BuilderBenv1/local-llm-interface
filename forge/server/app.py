@@ -16,10 +16,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from forge import chat as chatmod
 from forge import library
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
 from forge.llm import Engine
+from forge.tools.base import ToolContext
 from forge.tools.registry import build_registry
 
 STATIC = Path(__file__).parent / "static"
@@ -133,18 +135,27 @@ def create_app() -> FastAPI:
             if not d.is_dir():
                 continue
             state_file = d / "state.json"
-            entry = {"id": d.name, "status": "running", "workflow": "?"}
+            entry = {"id": d.name, "status": "interrupted", "workflow": "?"}
             if state_file.exists():
                 try:
                     saved = json.loads(state_file.read_text(encoding="utf-8"))
                     entry.update(status=saved.get("status", "?"),
                                  workflow=saved.get("workflow", "?"),
+                                 workflow_id=saved.get("workflow_id", ""),
                                  tokens_in=saved.get("tokens_in", 0),
-                                 tokens_out=saved.get("tokens_out", 0))
+                                 tokens_out=saved.get("tokens_out", 0),
+                                 resumed=saved.get("resumed", 0))
                 except Exception:
                     pass
+            # A run marked "running" that no live task owns is not running: its
+            # process went away without writing an ending. Say so, rather than
+            # showing a spinner that will never stop.
             if d.name in live:
                 entry["status"] = "running"
+            elif entry["status"] == "running":
+                entry["status"] = "interrupted"
+            entry["resumable"] = (entry["status"] in ("interrupted", "failed", "stopped")
+                                  and bool(entry.get("workflow_id")))
             out.append(entry)
         return out
 
@@ -164,7 +175,7 @@ def create_app() -> FastAPI:
         models = await engine.installed_models()
         model = payload.get("model") or ""
         if model not in models:
-            model = next((m for m in models if m.startswith("qwen3")), models[0])
+            model = next((m for m in models if "qwen3" in m.lower()), models[0])
 
         run_id = time.strftime("%Y%m%d-%H%M%S")
         while (RUNS / run_id).exists():
@@ -177,6 +188,7 @@ def create_app() -> FastAPI:
             workspace=workspace, run_dir=run_dir, default_model=model,
             context_window=int(payload.get("context") or 16384),
             inputs=payload.get("inputs") or {},
+            workflow_id=wid,
         )
 
         async def go() -> None:
@@ -192,6 +204,68 @@ def create_app() -> FastAPI:
         task = asyncio.create_task(go())
         live[run_id] = Live(run_id, runner, task)
         return {"id": run_id, "model": model, "workflow": wf.name}
+
+    @app.post("/api/runs/{run_id}/resume")
+    async def resume_run(run_id: str) -> dict:
+        """Continue a run that stopped before it finished.
+
+        The workspace is the one the run already built, so files written by
+        steps that succeeded are still there and are not done twice.
+        """
+        if run_id in live:
+            raise HTTPException(409, "That run is still going.")
+        d = _run_dir(run_id)
+        state_file = d / "state.json"
+        if not state_file.exists():
+            raise HTTPException(400, "That run stopped before it recorded any "
+                                     "state, so there is nothing to resume from.")
+        try:
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception:
+            raise HTTPException(400, "That run's saved state is unreadable.")
+        if saved.get("status") == "done":
+            raise HTTPException(400, "That run already finished.")
+
+        wid = saved.get("workflow_id") or ""
+        p = _workflow_path(wid) if wid else None
+        if p is None or not p.exists():
+            raise HTTPException(400, "The workflow this run came from is gone, "
+                                     "so it cannot be resumed.")
+        try:
+            wf = load(p)
+        except WorkflowError as e:
+            raise HTTPException(400, f"That workflow no longer loads: {e}")
+
+        if not await engine.available():
+            raise HTTPException(503, "Ollama is not running.")
+        models = await engine.installed_models()
+        model = saved.get("model") or ""
+        if model not in models:
+            model = next((m for m in models if "qwen3" in m.lower()), models[0])
+
+        workspace = d / "workspace"
+        runner = Runner(
+            wf, engine=engine, tools=build_registry(workspace),
+            workspace=workspace, run_dir=d, default_model=model,
+            context_window=int(saved.get("context_window") or 16384),
+            inputs=saved.get("inputs") or {},
+            workflow_id=wid,
+        )
+        runner.restore(saved)
+        remaining = [n.id for n in wf.nodes if n.status == "pending"]
+        if not remaining:
+            raise HTTPException(400, "Every step in that run already finished.")
+
+        async def go() -> None:
+            try:
+                await runner.run()
+            finally:
+                live.pop(run_id, None)
+
+        task = asyncio.create_task(go())
+        live[run_id] = Live(run_id, runner, task)
+        return {"id": run_id, "model": model, "workflow": wf.name,
+                "resuming": remaining, "attempt": runner.state.resumed + 1}
 
     @app.post("/api/runs/{run_id}/stop")
     async def stop_run(run_id: str) -> dict:
@@ -211,7 +285,14 @@ def create_app() -> FastAPI:
                 state = json.loads(state_file.read_text(encoding="utf-8"))
             except Exception:
                 state = {}
-        return {"id": run_id, "active": run_id in live, "state": state}
+        active = run_id in live
+        if not active and state.get("status") == "running":
+            state["status"] = "interrupted"
+        return {"id": run_id, "active": active, "state": state,
+                "resumable": (not active
+                              and state.get("status") in ("interrupted", "failed",
+                                                          "stopped")
+                              and bool(state.get("workflow_id")))}
 
     @app.get("/api/runs/{run_id}/events")
     async def run_events(run_id: str, since: int = 0) -> StreamingResponse:
@@ -292,6 +373,112 @@ def create_app() -> FastAPI:
         if not d.exists():
             raise HTTPException(404, "No such run.")
         return d
+
+    # --------------------------------------------------------------- ask --
+    @app.get("/api/chats")
+    async def chats() -> list[dict]:
+        return chatmod.list_chats()
+
+    @app.post("/api/chats")
+    async def chat_new(payload: dict) -> dict:
+        c = chatmod.new_chat(model=payload.get("model", ""),
+                             think=bool(payload.get("think")))
+        chatmod.save(c)
+        return c.to_dict()
+
+    @app.get("/api/chats/{cid}")
+    async def chat_get(cid: str) -> dict:
+        c = chatmod.load(cid)
+        if c is None:
+            raise HTTPException(404, "No such chat.")
+        return c.to_dict()
+
+    @app.patch("/api/chats/{cid}")
+    async def chat_patch(cid: str, payload: dict) -> dict:
+        c = chatmod.load(cid)
+        if c is None:
+            raise HTTPException(404, "No such chat.")
+        if "model" in payload:
+            c.model = payload["model"]
+        if "think" in payload:
+            c.think = bool(payload["think"])
+        if "title" in payload:
+            c.title = str(payload["title"])[:80]
+        chatmod.save(c)
+        return c.to_dict()
+
+    @app.delete("/api/chats/{cid}")
+    async def chat_delete(cid: str) -> dict:
+        chatmod.delete(cid)
+        return {"ok": True}
+
+    @app.post("/api/chats/{cid}/send")
+    async def chat_send(cid: str, payload: dict) -> StreamingResponse:
+        c = chatmod.load(cid)
+        if c is None:
+            raise HTTPException(404, "No such chat.")
+        text = (payload.get("text") or "").strip()
+        if not text:
+            raise HTTPException(400, "Say something first.")
+        if not await engine.available():
+            raise HTTPException(503, "Ollama is not running.")
+
+        models = await engine.installed_models()
+        model = payload.get("model") or c.model
+        if model not in models:
+            model = next((m for m in models if "qwen3" in m.lower()), models[0])
+        c.model = model
+        if "think" in payload:
+            c.think = bool(payload["think"])
+        use_tools = payload.get("tools", True)
+        ctx_window = int(payload.get("context") or 16384)
+
+        workspace = HOME / "ask" / c.id
+        workspace.mkdir(parents=True, exist_ok=True)
+        registry = build_registry(workspace)
+        tool_names = ["read_file", "write_file", "edit_file",
+                      "list_files", "run_command", "http_request"]
+        tools = registry.subset(tool_names) if use_tools else []
+
+        async def stream() -> AsyncIterator[str]:
+            queue: asyncio.Queue = asyncio.Queue()
+            loop = asyncio.get_running_loop()
+
+            def on_text(t: str) -> None:
+                loop.call_soon_threadsafe(queue.put_nowait, ("text", {"t": t}))
+
+            async def on_event(kind: str, data: dict) -> None:
+                await queue.put((kind, data))
+
+            tool_ctx = ToolContext(workspace=workspace, run_id=c.id)
+
+            async def work() -> None:
+                try:
+                    msg = await chatmod.send(
+                        c, text, engine, tools, tool_ctx, model=model,
+                        context_window=ctx_window, on_text=on_text,
+                        on_event=on_event)
+                    await queue.put(("done", {"tools": msg.tools,
+                                              "title": c.title,
+                                              "compactions": c.compactions}))
+                except Exception as e:                          # noqa: BLE001
+                    await queue.put(("error", {"message": str(e)}))
+                finally:
+                    await queue.put(("end", {}))
+
+            task = asyncio.create_task(work())
+            try:
+                while True:
+                    kind, data = await queue.get()
+                    if kind == "end":
+                        break
+                    yield f"event: {kind}\ndata: {json.dumps(data)}\n\n"
+            finally:
+                task.cancel()
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no"})
 
     # ------------------------------------------------------------ library --
     @app.get("/api/templates")
