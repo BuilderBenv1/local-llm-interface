@@ -22,6 +22,7 @@ from forge.harness.agent import (NO_TOOLS_LEFT, STUCK, clean_reply,
                                  extract_tool_call, strip_tool_calls,
                                  _build_system)
 from forge import claude_code
+from forge import kimi as kimimod
 from forge.llm import Engine, estimate_tokens
 from forge.tools.base import Tool, ToolContext, ToolResult
 
@@ -66,6 +67,7 @@ class Chat:
     summary: str = ""              # compacted older turns
     compactions: int = 0
     claude_session: str = ""       # so a Claude turn continues the last one
+    kimi_session: str = ""         # and likewise for Kimi
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -195,6 +197,10 @@ async def send(
         return await _send_claude(chat, text, model=model, tools=tools,
                                   on_text=on_text, on_event=on_event)
 
+    if kimimod.is_kimi(model):
+        return await _send_kimi(chat, text, model=model,
+                                on_text=on_text, on_event=on_event)
+
     # Compact BEFORE sending, never after. Discovering the prompt was too big
     # by having it silently truncated is the failure we are avoiding.
     budget = context_window - max_output_tokens - 400
@@ -297,6 +303,43 @@ async def _send_claude(
     message = Message("assistant", result.text or result.error,
                       tools=result.tools, engine="claude",
                       model=claude_code.alias(model), cost=result.cost_usd)
+    chat.messages.append(message)
+    save(chat)
+
+    if on_event and result.error:
+        await on_event("error", {"message": result.error})
+    return message
+
+
+async def _send_kimi(
+    chat: Chat,
+    text: str,
+    *,
+    model: str,
+    on_text: Callable[[str], None] | None = None,
+    on_event: Callable[[str, dict], Awaitable[None]] | None = None,
+) -> Message:
+    """A turn answered by Kimi.
+
+    Kimi keeps its own session, like Claude does, so nothing is compacted here
+    either. Its CLI returns the finished message rather than streaming it, so
+    the turn is announced before it starts - otherwise the interface would sit
+    blank with nothing to say for itself.
+    """
+    if on_event:
+        await on_event("engine", {"engine": "kimi",
+                                  "model": kimimod.alias(model),
+                                  "streams": False})
+
+    result = await kimimod.send(text, model=model,
+                                session_id=chat.kimi_session, on_text=on_text)
+
+    if result.session_id:
+        chat.kimi_session = result.session_id
+
+    message = Message("assistant", result.text or result.error,
+                      tools=result.tools, engine="kimi",
+                      model=kimimod.alias(model).split("/")[-1])
     chat.messages.append(message)
     save(chat)
 

@@ -31,7 +31,9 @@ async function loadStatus() {
     if (!s.ready) {
       $('dot').className = 'dot bad'; $('statusTx').textContent = 'no ollama';
       $('runBtn').disabled = true;
-      S.models = []; S.claude = s.claude || { available: false, models: [] };
+      S.models = [];
+      S.claude = s.claude || { available: false, models: [] };
+      S.kimi = s.kimi || { available: false, models: [] };
       renderModels();
       return;
     }
@@ -39,6 +41,7 @@ async function loadStatus() {
     $('runBtn').disabled = false;
     S.models = s.models;
     S.claude = s.claude || { available: false, models: [] };
+    S.kimi = s.kimi || { available: false, models: [] };
     renderModels();
   } catch {
     $('dot').className = 'dot bad'; $('statusTx').textContent = 'offline';
@@ -51,14 +54,19 @@ function renderModels() {
     const short = m.name.includes('/') ? m.name.split('/').pop() : m.name;
     return `<option value="${esc(m.name)}">${esc(short)}</option>`;
   }).join('');
-  const claude = ((S.claude || {}).models || []).map((m) =>
+  const opts = (list) => (list || []).map((m) =>
     `<option value="${esc(m.name)}">${esc(m.label)}</option>`).join('');
+  const claude = opts((S.claude || {}).models);
+  const kimi = opts((S.kimi || {}).models);
+
+  // Hosted engines are grouped under one heading that says what they do, so
+  // the boundary is read once rather than inferred per model.
+  const away = (claude && S.claude.available ? claude : '')
+             + (kimi && S.kimi.available ? kimi : '');
 
   $('mdSel').innerHTML =
     (local ? `<optgroup label="On this machine">${local}</optgroup>` : '') +
-    (claude && S.claude.available
-      ? `<optgroup label="Claude Code — leaves this machine">${claude}</optgroup>`
-      : '');
+    (away ? `<optgroup label="Leaves this machine">${away}</optgroup>` : '');
 
   if (keep && [...$('mdSel').options].some((o) => o.value === keep)) {
     $('mdSel').value = keep;
@@ -71,6 +79,8 @@ function renderModels() {
 }
 
 const isClaude = (m) => String(m || '').startsWith('claude:');
+const isKimi = (m) => String(m || '').startsWith('kimi:');
+const isRemote = (m) => isClaude(m) || isKimi(m);
 
 // ─── workflows ─────────────────────────────────────────────────────────────
 async function loadWorkflows() {
@@ -516,6 +526,7 @@ function setMode(mode) {
   }
   if (models) {
     $('railHead').textContent = 'Installed';
+    labelScanButton();
     renderInstalled();
     loadModels();
     return;
@@ -566,7 +577,9 @@ async function openChat(id) {
   $('thread').innerHTML = '';
   if (c.summary) fold(`compacted ${c.compactions}×  ·  earlier turns kept as notes`);
   (c.messages || []).forEach((m) => {
-    const tag = m.engine === 'claude' ? `claude:${m.model || ''}` : (m.model || 'local');
+    const tag = m.engine === 'claude' ? `claude:${m.model || ''}`
+      : m.engine === 'kimi' ? `kimi:${m.model || ''}`
+      : (m.model || 'local');
     const t = turn(m.role === 'user' ? 'you' : 'me', m.role === 'user' ? '' : tag);
     t.say.textContent = m.content;
     if (m.cost) t.cost.textContent = `$${Number(m.cost).toFixed(4)}`;
@@ -582,9 +595,12 @@ function turn(who, model) {
   // Which engine answered is stated on every turn. In a tool whose whole
   // purpose is comparing local against Claude - and keeping some work away
   // from Claude entirely - that is not decoration.
+  const name = isClaude(model) ? model.slice(7)
+    : isKimi(model) ? model.slice(5).split('/').pop()
+    : 'local';
   const badge = who === 'me' && model
-    ? `<span class="eng ${isClaude(model) ? 'off' : 'on'}">${
-        isClaude(model) ? esc(model.slice(7)) : 'local'}</span>` : '';
+    ? `<span class="eng ${isRemote(model) ? 'off' : 'on'}">${esc(name)}</span>`
+    : '';
   el.innerHTML = `<div class="who">${who === 'you' ? 'You' : 'Forge'}${badge}
     <span class="cost"></span></div>
     <div class="calls"></div><div class="say"></div>`;
@@ -660,6 +676,9 @@ async function send() {
 
         if (kind === 'text') { me.say.textContent += d.t; scroll(); }
         else if (kind === 'text.reset') me.say.textContent = '';
+        else if (kind === 'engine' && d.streams === false) {
+          me.cost.textContent = 'working — this engine answers in one go';
+        }
         else if (kind === 'compacting') fold('compacting — folding older turns into notes');
         else if (kind === 'tool.start') { pending = call(me, d.tool, null, ''); scroll(); }
         else if (kind === 'tool.done' && pending) {
@@ -668,7 +687,7 @@ async function send() {
           if (!d.ok && d.error) pending.querySelector('.a').textContent = d.error.slice(0, 110);
           pending = null;
         } else if (kind === 'done') {
-          if (d.cost) me.cost.textContent = `$${Number(d.cost).toFixed(4)}`;
+          me.cost.textContent = d.cost ? `$${Number(d.cost).toFixed(4)}` : '';
         } else if (kind === 'error') {
           me.say.textContent = d.message || 'Something went wrong.';
           me.el.classList.add('bad');
@@ -804,7 +823,8 @@ async function removeModel(id, btn) {
 async function runScan(judge) {
   if (M.busy) return;
   M.busy = true;
-  const label = judge && isClaude(judge) ? 'Asking Claude' : 'Scanning';
+  const label = !judge || !isRemote(judge) ? 'Scanning'
+    : isKimi(judge) ? 'Asking Kimi' : 'Asking Claude';
   $('scanBtn').disabled = true; $('scanClaudeBtn').disabled = true;
   $('scanWhen').textContent = `${label}…`;
   try {
@@ -822,10 +842,24 @@ async function runScan(judge) {
 $('scanBtn').onclick = () => {
   // Judged by whatever local model is selected, so the profile stays here.
   const local = (S.models || []).map((m) => m.name);
-  const chosen = isClaude($('mdSel').value) ? local[0] : $('mdSel').value;
+  const chosen = isRemote($('mdSel').value) ? local[0] : $('mdSel').value;
   runScan(chosen || '');
 };
-$('scanClaudeBtn').onclick = () => runScan('claude:sonnet');
+// The paid-engine judge follows whichever hosted model is selected, so a Kimi
+// subscription is usable everywhere a Claude one is.
+function hostedJudge() {
+  const chosen = $('mdSel').value;
+  return isRemote(chosen) ? chosen : 'claude:sonnet';
+}
+
+function labelScanButton() {
+  const j = hostedJudge();
+  $('scanClaudeBtn').textContent =
+    `Ask ${isKimi(j) ? 'Kimi' : 'Claude'} to judge`;
+}
+
+$('scanClaudeBtn').onclick = () => runScan(hostedJudge());
+$('mdSel').addEventListener('change', labelScanButton);
 
 $('modeBuild').onclick = () => setMode('build');
 $('modeAsk').onclick = () => setMode('ask');

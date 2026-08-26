@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from forge import chat as chatmod
 from forge import claude_code
+from forge import kimi as kimimod
 from forge import discover, hub, profile as profiles, pull
 from forge import library
 from forge.harness.graph import WorkflowError, load
@@ -102,8 +103,10 @@ def create_app() -> FastAPI:
     async def status() -> dict:
         claude = {"available": claude_code.available(),
                   "models": claude_code.catalogue()}
+        kimi = {"available": kimimod.available(),
+                "models": kimimod.catalogue() if kimimod.available() else []}
         if not await engine.available():
-            return {"ready": False, "claude": claude, "models": [],
+            return {"ready": False, "claude": claude, "kimi": kimi, "models": [],
                     "message": "Ollama is not running. Start it and refresh."}
         models = await engine.installed_models()
         detail = []
@@ -114,7 +117,7 @@ def create_app() -> FastAPI:
                                "capabilities": sorted(info.capabilities)})
             except Exception:
                 detail.append({"name": m, "context": 0, "capabilities": []})
-        return {"ready": True, "models": detail, "claude": claude,
+        return {"ready": True, "models": detail, "claude": claude, "kimi": kimi,
                 "agents": [{"name": n, "description": a.description,
                             "tools": a.default_tools}
                            for n, a in library.load_agents()[0].items()],
@@ -470,11 +473,14 @@ def create_app() -> FastAPI:
             raise HTTPException(400, "Say something first.")
 
         model = payload.get("model") or c.model
-        if claude_code.is_claude(model):
+        if claude_code.is_claude(model) or kimimod.is_kimi(model):
             # Ollama is irrelevant to this turn, so its being down must not
-            # block it - the whole point of two engines is that one can be out.
-            if not claude_code.available():
+            # block it - the point of several engines is that one can be out.
+            if claude_code.is_claude(model) and not claude_code.available():
                 raise HTTPException(503, "Claude Code is not installed on this "
+                                         "machine.")
+            if kimimod.is_kimi(model) and not kimimod.available():
+                raise HTTPException(503, "Kimi Code is not installed on this "
                                          "machine.")
         else:
             if not await engine.available():
@@ -557,6 +563,8 @@ def create_app() -> FastAPI:
         judge = str(payload.get("judge") or "")
         if judge and claude_code.is_claude(judge) and not claude_code.available():
             raise HTTPException(400, "Claude Code is not installed on this machine.")
+        if judge and kimimod.is_kimi(judge) and not kimimod.available():
+            raise HTTPException(400, "Kimi Code is not installed on this machine.")
         found = await discover.scan(
             engine, judge=judge,
             limit=min(int(payload.get("limit") or 24), 60),

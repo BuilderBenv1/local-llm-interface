@@ -22,8 +22,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from forge import claude_code, hub, profile as profiles
+from forge import claude_code, hub, kimi as kimimod, profile as profiles
 from forge.llm import Engine
+
+NL = chr(10)
 
 STORE = Path.home() / ".forge" / "discover.json"
 PURPOSE_FILE = Path.home() / ".forge" / "purpose.txt"
@@ -156,10 +158,19 @@ async def _judge_local(engine: Engine, model: str, question: str) -> str:
     return result.text
 
 
-async def _judge_claude(model: str, question: str) -> str:
-    result = await claude_code.send(
-        f"{JUDGE_SYSTEM}\n\n{question}", model=model, allow_tools=False)
-    return result.text or result.error
+async def _judge_hosted(model: str, question: str) -> str:
+    """Claude or Kimi. Neither takes a separate system prompt in one-shot
+    mode, so the instructions ride in front of the question."""
+    prompt = JUDGE_SYSTEM + NL + NL + question
+    if kimimod.is_kimi(model):
+        outcome = await kimimod.send(prompt, model=model)
+    else:
+        outcome = await claude_code.send(prompt, model=model, allow_tools=False)
+    return outcome.text or outcome.error
+
+
+def is_hosted(model: str) -> bool:
+    return claude_code.is_claude(model) or kimimod.is_kimi(model)
 
 
 async def scan(
@@ -231,7 +242,7 @@ async def scan(
             ", ".join(installed) if installed else "nothing yet",
         ])
         say("judging", n=len(runnable), judge=judge)
-        gate = asyncio.Semaphore(1 if claude_code.is_claude(judge) else 2)
+        gate = asyncio.Semaphore(1 if is_hosted(judge) else 2)
 
         async def one(entry: dict) -> None:
             mine = already(entry["id"])
@@ -245,8 +256,8 @@ async def scan(
                 card = await hub.card(entry["id"])
                 question = _question(entry, card, who)
                 try:
-                    if claude_code.is_claude(judge):
-                        text = await _judge_claude(judge, question)
+                    if is_hosted(judge):
+                        text = await _judge_hosted(judge, question)
                     else:
                         text = await _judge_local(engine, judge, question)
                 except Exception as e:                          # noqa: BLE001
