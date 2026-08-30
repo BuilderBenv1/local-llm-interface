@@ -24,6 +24,8 @@ from forge import library
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
 from forge.llm import Engine
+from forge.routing import Router, RoutingStore
+from forge.routing import seed as routing_seed
 from forge.tools.base import ToolContext
 from forge.tools.registry import build_registry
 
@@ -57,6 +59,13 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Forge", docs_url=None, redoc_url=None)
     engine = Engine()
     live: dict[str, Live] = {}
+
+    async def _build_router() -> Router:
+        """A router over a freshly seeded capability store, so a routed run
+        starts from what this machine can reach right now."""
+        store = RoutingStore()
+        await routing_seed.sync(store, engine)
+        return Router(store)
 
     RUNS.mkdir(parents=True, exist_ok=True)
     WORKFLOWS.mkdir(parents=True, exist_ok=True)
@@ -225,7 +234,12 @@ def create_app() -> FastAPI:
             raise HTTPException(503, "Ollama is not running.")
         models = await engine.installed_models()
         model = payload.get("model") or ""
-        if model not in models:
+        router = None
+        if model == "auto":
+            # Per-step capability routing instead of one model for the run.
+            router = await _build_router()
+            model = ""
+        elif model not in models:
             model = next((m for m in models if "qwen3" in m.lower()), models[0])
 
         run_id = time.strftime("%Y%m%d-%H%M%S")
@@ -240,6 +254,7 @@ def create_app() -> FastAPI:
             context_window=int(payload.get("context") or 16384),
             inputs=payload.get("inputs") or {},
             workflow_id=wid,
+            router=router,
         )
 
         async def go() -> None:
@@ -291,7 +306,12 @@ def create_app() -> FastAPI:
             raise HTTPException(503, "Ollama is not running.")
         models = await engine.installed_models()
         model = saved.get("model") or ""
-        if model not in models:
+        router = None
+        if not model:
+            # An empty saved model means the run was capability-routed;
+            # resume it the same way rather than pinning a model it never had.
+            router = await _build_router()
+        elif model not in models:
             model = next((m for m in models if "qwen3" in m.lower()), models[0])
 
         workspace = d / "workspace"
@@ -301,6 +321,7 @@ def create_app() -> FastAPI:
             context_window=int(saved.get("context_window") or 16384),
             inputs=saved.get("inputs") or {},
             workflow_id=wid,
+            router=router,
         )
         runner.restore(saved)
         remaining = [n.id for n in wf.nodes if n.status == "pending"]

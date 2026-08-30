@@ -19,7 +19,8 @@ from forge.agents import AgentDef
 from forge.library import load_agents
 from forge.harness import agent as agent_node
 from forge.harness.graph import Node, Workflow
-from forge.llm import Engine, ModelUnavailable, OllamaError
+from forge.llm import Engine, ModelUnavailable, OllamaError, estimate_tokens
+from forge.routing import Decision, NoEligibleEngine, Router, TaskSpec, complexity_of
 from forge.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
 
 TEMPLATE = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
@@ -107,6 +108,7 @@ class Runner:
         context_window: int = 16384,
         inputs: dict[str, Any] | None = None,
         workflow_id: str = "",
+        router: Router | None = None,
     ):
         self.wf = workflow
         self.engine = engine
@@ -116,6 +118,11 @@ class Runner:
         self.agents = {**load_agents()[0], **(agents or {})}
         self.default_model = default_model
         self.context_window = context_window
+        # Capability routing. Engages only where nothing pinned a model - an
+        # explicit choice on the node, the agent, or the run always wins.
+        self.router = router
+        self._decisions: dict[str, Decision] = {}     # node id -> logged decision
+        self._signals: dict[str, dict] = {}           # node id -> outcome detail
         self.state = RunState(id=run_dir.name, workflow=workflow.name,
                               workflow_id=workflow_id, model=default_model,
                               context_window=context_window,
@@ -211,16 +218,52 @@ class Runner:
             return None
         loaded = getattr(self.engine, "_pinned_ctx", {})
         for n in ready:
-            if n.kind == "agent" and self._model_for(n) in loaded:
-                return n
+            if n.kind != "agent":
+                continue
+            try:
+                if self._model_for(n) in loaded:
+                    return n
+            except NoEligibleEngine:
+                continue          # scheduling preference only; the node itself
+                                  # will fail with the full explanation
         return ready[0]
 
     def _model_for(self, node: Node) -> str:
         if node.model:
             return node.model
         definition = self.agents.get(node.agent)
-        return (definition.model if definition and definition.model
-                else self.default_model)
+        if definition and definition.model:
+            return definition.model
+        if self.router is not None and not self.default_model:
+            return self._route(node).engine_id
+        return self.default_model
+
+    def _route(self, node: Node) -> Decision:
+        """Ask the capability store which engine takes this node.
+
+        Routed once per node and cached: the decision is logged in the store,
+        and logging a fresh one every time the scheduler peeks would fabricate
+        history. Only engines this harness can execute are eligible - agent
+        nodes run through the local engine, so the adapter filter says
+        'ollama'; hosted engines stay routable from surfaces that drive them.
+        """
+        cached = self._decisions.get(node.id)
+        if cached is not None:
+            return cached
+        definition = self.agents.get(node.agent)
+        effort = node.complexity or (definition.effort if definition else "")
+        task = TaskSpec(
+            task_type=(definition.task_type
+                       if definition and definition.task_type else "general"),
+            complexity=complexity_of(effort),
+            context_tokens=(estimate_tokens(node.prompt)
+                            + node.max_output_tokens + 2048),
+            adapters=("ollama",),
+            requested_by=f"{self.state.id}/{node.id}",
+        )
+        decision = self.router.route(task)
+        self._decisions[node.id] = decision
+        return decision
 
     # ---------------------------------------------------------------- run --
     async def run(self) -> RunState:
@@ -265,10 +308,25 @@ class Runner:
 
     async def _run_node(self, node: Node) -> None:
         node.status = "running"
+        # Routing can refuse (no eligible engine). That refusal is this node's
+        # failure, reported with the router's full explanation - never a
+        # silent fall-back to whatever model happens to be around.
+        try:
+            model_label = self._model_for(node) if node.kind == "agent" else ""
+        except NoEligibleEngine as e:
+            node.status, node.error = "failed", str(e)
+            await self.log.emit("node.start", {"id": node.id, "kind": node.kind,
+                                               "title": node.label, "model": ""})
+            await self.log.emit("node.end", {"id": node.id, "status": "failed",
+                                             "error": node.error, "seconds": 0})
+            self._save_state()
+            return
+
         await self.log.emit("node.start", {"id": node.id, "kind": node.kind,
                                            "title": node.label,
-                                           "model": self._model_for(node)})
+                                           "model": model_label})
         started = time.time()
+        failure_kind = ""
         try:
             handler = {
                 "agent": self._run_agent,
@@ -282,16 +340,44 @@ class Runner:
                 raise RuntimeError(f"'{node.kind}' is not a node kind Forge knows.")
             await handler(node)
             node.status = "done"
-        except (ModelUnavailable, OllamaError) as e:
-            node.status, node.error = "failed", str(e)
+        except ModelUnavailable as e:
+            node.status, node.error, failure_kind = "failed", str(e), "unavailable"
+        except OllamaError as e:
+            node.status, node.error, failure_kind = "failed", str(e), "engine_error"
         except Exception as e:                                  # noqa: BLE001
-            node.status, node.error = "failed", str(e)
+            node.status, node.error, failure_kind = "failed", str(e), "error"
 
         await self.log.emit("node.end", {
             "id": node.id, "status": node.status, "error": node.error,
             "seconds": round(time.time() - started, 1),
         })
+        await self._record_outcome(node, started, failure_kind)
         self._save_state()
+
+    async def _record_outcome(self, node: Node, started: float,
+                              failure_kind: str) -> None:
+        """Close the routing loop: what the chosen engine actually did goes
+        back into the capability store, so the next decision knows."""
+        decision = self._decisions.get(node.id)
+        if decision is None or self.router is None:
+            return
+        signals = self._signals.pop(node.id, {})
+        ok = node.status == "done"
+        try:
+            self.router.record_outcome(
+                decision, ok=ok,
+                quality=signals.get("quality") if ok else 0.0,
+                failure_kind=(signals.get("failure_kind", "") if ok
+                              else failure_kind),
+                detail=node.error,
+                latency_ms=round((time.time() - started) * 1000, 1),
+                tokens_in=signals.get("tokens_in"),
+                tokens_out=signals.get("tokens_out"),
+            )
+        except Exception as e:                                  # noqa: BLE001
+            await self.log.emit("node.warning", {
+                "id": node.id,
+                "message": f"The routing outcome could not be recorded: {e}"})
 
     # ----------------------------------------------------------- handlers --
     async def _run_agent(self, node: Node) -> None:
@@ -328,6 +414,19 @@ class Runner:
         self.state.tokens_out += result.output_tokens
         self.publish(node, node.output, result.text)
         self.publish(node, "tool_calls", result.tool_calls)
+
+        # Quality signal for the routing outcome log. A cut-off answer or a
+        # forced landing is a degraded success, and saying so is what lets
+        # the router learn which engines run out of road on this work.
+        quality, failure_kind = 1.0, ""
+        if result.truncated:
+            quality, failure_kind = 0.5, "truncated"
+        elif result.hit_limit:
+            quality, failure_kind = 0.7, "hit_tool_limit"
+        self._signals[node.id] = {
+            "quality": quality, "failure_kind": failure_kind,
+            "tokens_in": result.prompt_tokens, "tokens_out": result.output_tokens,
+        }
 
         if result.truncated:
             await self.log.emit("node.warning", {

@@ -69,7 +69,19 @@ async def cmd_run(args: argparse.Namespace) -> int:
     if not await engine.available():
         print(f"{RED}Ollama is not running.{RESET} Start it and try again.")
         return 1
-    model = await pick_model(engine, args.model)
+
+    router = None
+    if args.model == "auto":
+        # Route per step from the capability store instead of one model for
+        # the whole run. Seeded first so the store reflects this machine now.
+        from forge.routing import Router, RoutingStore
+        from forge.routing import seed as routing_seed
+        store = RoutingStore()
+        await routing_seed.sync(store, engine)
+        router = Router(store)
+        model = ""
+    else:
+        model = await pick_model(engine, args.model)
 
     run_id = new_run_id()
     run_dir = RUNS / run_id
@@ -77,13 +89,14 @@ async def cmd_run(args: argparse.Namespace) -> int:
 
     print()
     print(f"{BOLD}{wf.name}{RESET}")
-    print(f"{DIM}model {model}  ·  workspace {workspace}{RESET}")
+    shown = model or "chosen per step by the capability router"
+    print(f"{DIM}model {shown}  ·  workspace {workspace}{RESET}")
     print()
 
     runner = Runner(wf, engine=engine, tools=build_registry(workspace),
                     workspace=workspace, run_dir=run_dir,
                     default_model=model, context_window=args.context,
-                    inputs=inputs)
+                    inputs=inputs, router=router)
 
     queue = runner.log.subscribe()
     printer = asyncio.create_task(_print_events(queue))
@@ -188,6 +201,79 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+async def cmd_routing(args: argparse.Namespace) -> int:
+    """Seed, inspect and interrogate the capability router."""
+    from forge.routing import (NoEligibleEngine, Router, RoutingStore,
+                               TaskSpec, complexity_of)
+    from forge.routing import seed as routing_seed
+
+    store = RoutingStore(args.db) if args.db else RoutingStore()
+
+    if args.action == "seed":
+        engine = Engine()
+        try:
+            result = await routing_seed.sync(store, engine)
+        finally:
+            await engine.aclose()
+        for name in result["registered"]:
+            print(f"  {GREEN}✓{RESET} {name}")
+        for name in result["disabled"]:
+            print(f"  {DIM}✗ {name} (unreachable, disabled){RESET}")
+        if not result["registered"]:
+            print(f"{YELLOW}Nothing reachable. Is Ollama running, or a CLI "
+                  f"installed?{RESET}")
+        return 0
+
+    if args.action == "engines":
+        rows = store.engines()
+        if not rows:
+            print(f"{DIM}No engines registered. Run: forge routing seed{RESET}")
+            return 0
+        for r in rows:
+            mark = {"enabled": GREEN + "●", "disabled": YELLOW + "●",
+                    "deprecated": DIM + "●"}[r.status] + RESET
+            print(f"  {mark} {BOLD}{r.engine_id}{RESET}  "
+                  f"{DIM}{r.adapter} · ctx {r.context_window:,} · {r.status}"
+                  f"{' → ' + r.replaced_by if r.replaced_by else ''}{RESET}")
+        return 0
+
+    if args.action == "explain":
+        router = Router(store)
+        task = TaskSpec(task_type=args.task_type,
+                        complexity=complexity_of(args.complexity),
+                        context_tokens=args.context,
+                        requested_by="cli-explain")
+        try:
+            decision = router.route(task)
+        except NoEligibleEngine as e:
+            print(f"{RED}{e}{RESET}")
+            return 1
+        print(f"\n{BOLD}→ {decision.engine_id}{RESET}  "
+              f"{DIM}score {decision.score:.4f} · decision logged as "
+              f"{decision.decision_id}{RESET}\n")
+        print(f"{DIM}weights at complexity {task.effort():.2f}:{RESET} " +
+              ", ".join(f"{k}={v:.2f}"
+                        for k, v in decision.breakdown["weights"].items()))
+        for c in decision.breakdown["candidates"]:
+            sig = ", ".join(f"{k}={v}" for k, v in c["signals"].items())
+            print(f"  {c['score']:.4f}  {c['engine_id']}  {DIM}{sig}{RESET}")
+        for e in decision.breakdown["excluded"]:
+            print(f"  {DIM}excluded  {e['engine_id']}: {e['reason']}{RESET}")
+        return 0
+
+    if args.action == "failures":
+        modes = store.failure_modes()
+        if not modes:
+            print(f"{DIM}No failures recorded yet.{RESET}")
+            return 0
+        for m in modes:
+            print(f"  {m['occurrences']:>4}× {BOLD}{m['engine_id']}{RESET} "
+                  f"{DIM}{m['task_type']} · {m['failure_kind'] or '?'} · "
+                  f"last {m['last_seen']}{RESET}")
+        return 0
+    return 1
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
         wf = load(args.workflow)
@@ -215,6 +301,16 @@ def main(argv: list[str] | None = None) -> int:
     v = sub.add_parser("validate", help="Check a workflow file for problems.")
     v.add_argument("workflow")
 
+    rt = sub.add_parser("routing",
+                        help="Capability routing: seed engines, inspect, explain.")
+    rt.add_argument("action", choices=["seed", "engines", "explain", "failures"])
+    rt.add_argument("--task-type", default="general")
+    rt.add_argument("--complexity", default="medium",
+                    help="low, medium, high, or a number 0..1")
+    rt.add_argument("--context", type=int, default=4096,
+                    help="tokens of context the task needs")
+    rt.add_argument("--db", default="", help="alternate routing database path")
+
     args = parser.parse_args(argv)
     if args.command == "run":
         return asyncio.run(cmd_run(args))
@@ -224,6 +320,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_list(args)
     if args.command == "validate":
         return cmd_validate(args)
+    if args.command == "routing":
+        return asyncio.run(cmd_routing(args))
     return 1
 
 
