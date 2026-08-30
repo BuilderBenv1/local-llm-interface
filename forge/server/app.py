@@ -96,6 +96,26 @@ def create_app() -> FastAPI:
                 raise
             except Exception:                                   # noqa: BLE001
                 pass                        # a failed sweep must not kill the loop
+            try:
+                # Capability gaps nobody has scanned for yet. Unattended, this
+                # is a metadata-only scan - candidates recorded, nothing
+                # downloaded, nothing run. The full stage-benchmark-promote
+                # pipeline runs unattended ONLY under autonomous_promotion=1,
+                # the sandbox-context flag that ships off; everywhere else
+                # staging and approval stay deliberate CLI acts.
+                from forge.routing import discovery as gap_discovery
+                store = RoutingStore()
+                autonomous = store.config().get("autonomous_promotion", 0) == 1
+                for task_type in store.unscanned_gap_task_types():
+                    if autonomous and await engine.available():
+                        await gap_discovery.pipeline(store, task_type,
+                                                     engine.chat, engine)
+                    else:
+                        await gap_discovery.scan(store, task_type)
+            except asyncio.CancelledError:
+                raise
+            except Exception:                                   # noqa: BLE001
+                pass
             await asyncio.sleep(1800)
 
     @app.on_event("shutdown")

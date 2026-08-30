@@ -215,3 +215,160 @@ INSERT OR IGNORE INTO routing_config (name, value, description) VALUES
     ('cost_scale',     0.05, 'USD per call at which the cost score halves.'),
     ('latency_scale',  8000, 'Milliseconds at which the latency score halves.'),
     ('outcome_window', 200,  'Most recent outcomes per (engine, task) consulted for reliability and latency.');
+
+-- ===========================================================================
+-- Capability-gap discovery: notice what no engine can do well, look for
+-- candidates, benchmark them in staging, and PROPOSE - never silently adopt.
+-- All new tables (no ALTERs), so re-running this file migrates an existing
+-- database in place.
+-- ===========================================================================
+
+-- A gap is an event: the router was asked for work nothing could take, or
+-- nothing could take well. Append-only - a gap that later closes is closed
+-- by the discovery_candidates/promotions that answer it, not by editing
+-- history. Deduplication happens at insert time (see store.record_gap).
+CREATE TABLE IF NOT EXISTS capability_gaps (
+    gap_id         TEXT PRIMARY KEY,
+    task_type      TEXT NOT NULL REFERENCES task_types (name),
+    reason         TEXT NOT NULL
+                   CHECK (reason IN ('no_eligible_engine', 'below_threshold')),
+    complexity     REAL NOT NULL DEFAULT 0.5,
+    context_tokens INTEGER NOT NULL DEFAULT 0,
+    detail         TEXT NOT NULL DEFAULT '',   -- JSON: exclusions or scores
+    created_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_gaps_task ON capability_gaps (task_type, created_at);
+
+-- What a discovery scan found, one row per repo considered - including the
+-- rejected ones, with the reason, because "we looked and said no" is as much
+-- a part of the record as "we staged it". rank_score orders the shortlist
+-- and nothing else: popularity is a candidate filter, never a trust signal.
+-- Trust comes from the local benchmark in evaluation_log.
+CREATE TABLE IF NOT EXISTS discovery_candidates (
+    candidate_id   TEXT PRIMARY KEY,
+    gap_id         TEXT REFERENCES capability_gaps (gap_id),   -- NULL: scheduled scan
+    task_type      TEXT NOT NULL REFERENCES task_types (name),
+    repo_id        TEXT NOT NULL,
+    license        TEXT NOT NULL DEFAULT '',
+    format         TEXT NOT NULL DEFAULT '',   -- 'gguf' | 'safetensors'
+    pick           TEXT NOT NULL DEFAULT '',   -- quant label or file selection
+    size_gb        REAL,
+    downloads      INTEGER NOT NULL DEFAULT 0,
+    likes          INTEGER NOT NULL DEFAULT 0,
+    updated        TEXT NOT NULL DEFAULT '',
+    has_benchmarks INTEGER NOT NULL DEFAULT 0 CHECK (has_benchmarks IN (0, 1)),
+    rank_score     REAL NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL DEFAULT 'shortlisted'
+                   CHECK (status IN ('shortlisted', 'rejected', 'staged')),
+    reject_reason  TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_candidates_task
+    ON discovery_candidates (task_type, created_at);
+
+-- A candidate that was actually downloaded, into the staging area and under
+-- a staged-only tag - never the live engine table. Lifecycle rows, mutable:
+-- staged -> evaluated -> proposed -> promoted | rejected | discarded.
+CREATE TABLE IF NOT EXISTS staged_models (
+    staged_id    TEXT PRIMARY KEY,
+    candidate_id TEXT REFERENCES discovery_candidates (candidate_id),
+    repo_id      TEXT NOT NULL,
+    task_type    TEXT NOT NULL REFERENCES task_types (name),
+    ollama_tag   TEXT NOT NULL DEFAULT '',    -- forge-staged/<slug>
+    path         TEXT NOT NULL DEFAULT '',    -- staging directory on disk
+    size_gb      REAL,
+    license      TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'staged'
+                 CHECK (status IN ('staged', 'evaluated', 'proposed',
+                                   'promoted', 'rejected', 'discarded')),
+    note         TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Benchmark results, append-only, for staged candidates AND active engines
+-- alike - a comparison is only honest when both sides ran the same suite on
+-- the same box. `phase` says which side a row belongs to. Exactly one of
+-- engine_id / staged_id is set.
+CREATE TABLE IF NOT EXISTS evaluation_log (
+    eval_id    TEXT PRIMARY KEY,
+    engine_id  TEXT REFERENCES engines (engine_id),
+    staged_id  TEXT REFERENCES staged_models (staged_id),
+    phase      TEXT NOT NULL CHECK (phase IN ('staged', 'active')),
+    task_type  TEXT NOT NULL REFERENCES task_types (name),
+    suite      TEXT NOT NULL DEFAULT '',
+    case_id    TEXT NOT NULL DEFAULT '',
+    score      REAL NOT NULL CHECK (score >= 0 AND score <= 1),
+    output_sample TEXT NOT NULL DEFAULT '',
+    latency_ms REAL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK ((engine_id IS NULL) <> (staged_id IS NULL))
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_subject
+    ON evaluation_log (task_type, phase, engine_id, staged_id);
+
+-- A staged model that beat the active baseline by the configured margin
+-- becomes a proposal - a record a person approves or declines. It is never
+-- acted on automatically unless autonomous_promotion is switched on, which
+-- is for sandbox contexts and ships off.
+CREATE TABLE IF NOT EXISTS promotion_proposals (
+    proposal_id        TEXT PRIMARY KEY,
+    staged_id          TEXT NOT NULL REFERENCES staged_models (staged_id),
+    task_type          TEXT NOT NULL REFERENCES task_types (name),
+    staged_score       REAL NOT NULL,
+    baseline_engine_id TEXT REFERENCES engines (engine_id),  -- NULL: gap had no engine at all
+    baseline_score     REAL,
+    delta              REAL NOT NULL,
+    license            TEXT NOT NULL DEFAULT '',
+    size_gb            REAL,
+    status             TEXT NOT NULL DEFAULT 'open'
+                       CHECK (status IN ('open', 'approved', 'declined')),
+    decided_by         TEXT NOT NULL DEFAULT '',   -- 'cli' | 'auto'
+    decided_at         TEXT,
+    note               TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- The license allow-list. DEFAULT DENY: a repo whose license tag is not a
+-- row here is rejected, no license tag included. Widening the list is an
+-- INSERT, and a deliberate act.
+CREATE TABLE IF NOT EXISTS allowed_licenses (
+    license TEXT PRIMARY KEY,
+    note    TEXT NOT NULL DEFAULT ''
+);
+
+-- Append-only enforcement for the two log tables.
+CREATE TRIGGER IF NOT EXISTS gaps_no_update
+BEFORE UPDATE ON capability_gaps
+BEGIN SELECT RAISE(ABORT, 'capability_gaps is append-only'); END;
+
+CREATE TRIGGER IF NOT EXISTS gaps_no_delete
+BEFORE DELETE ON capability_gaps
+BEGIN SELECT RAISE(ABORT, 'capability_gaps is append-only'); END;
+
+CREATE TRIGGER IF NOT EXISTS eval_no_update
+BEFORE UPDATE ON evaluation_log
+BEGIN SELECT RAISE(ABORT, 'evaluation_log is append-only'); END;
+
+CREATE TRIGGER IF NOT EXISTS eval_no_delete
+BEFORE DELETE ON evaluation_log
+BEGIN SELECT RAISE(ABORT, 'evaluation_log is append-only'); END;
+
+INSERT OR IGNORE INTO allowed_licenses (license, note) VALUES
+    ('apache-2.0',   'permissive'),
+    ('mit',          'permissive'),
+    ('bsd-2-clause', 'permissive'),
+    ('bsd-3-clause', 'permissive'),
+    ('cc0-1.0',      'public domain'),
+    ('cc-by-4.0',    'attribution');
+
+INSERT OR IGNORE INTO routing_config (name, value, description) VALUES
+    ('gap_quality_threshold',  0.35, 'Best eligible score below this logs a below_threshold capability gap (the task still routes).'),
+    ('gap_dedup_minutes',      60,   'A gap identical in task type and reason within this window is not logged again.'),
+    ('staging_disk_budget_gb', 30,   'Total disk the staging area may hold. Checked against reported file sizes BEFORE any download.'),
+    ('discovery_shortlist',    5,    'How many top-ranked candidates a scan shortlists.'),
+    ('promotion_margin',       0.08, 'A staged model must beat the active baseline mean benchmark score by this much to earn a proposal.'),
+    ('autonomous_promotion',   0,    'DANGER: 1 auto-approves and promotes winning proposals. Sandbox / non-client-facing contexts only. Ships off.');

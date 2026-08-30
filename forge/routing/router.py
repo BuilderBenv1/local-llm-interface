@@ -89,7 +89,17 @@ class Router:
 
         candidates, excluded = self._eligible(task)
         if not candidates:
-            raise NoEligibleEngine(self._explain_empty(task, excluded))
+            # Still a hard failure for the caller - but also a capability gap
+            # on the record, so discovery knows what to go looking for.
+            gap_id = self.store.record_gap(
+                task_type=task.task_type, reason="no_eligible_engine",
+                complexity=task.effort(), context_tokens=task.context_tokens,
+                detail=json.dumps({"excluded": excluded}))
+            raise NoEligibleEngine(
+                self._explain_empty(task, excluded)
+                + f"\nCapability gap recorded ({gap_id}). "
+                f"'forge routing discover --task-type {task.task_type}' "
+                f"looks for candidates.")
 
         cfg = self.store.config()
         weights = self._effective_weights(task.effort())
@@ -104,6 +114,19 @@ class Router:
         scored.sort(key=lambda s: (-s[0], self._cost_estimate(s[1], task) or 0.0,
                                    s[1].engine_id))
         best_score, best, best_parts = scored[0]
+
+        # Eligible but weak across the board is a gap too. The task still
+        # routes - a mediocre engine beats no engine - but the shortfall goes
+        # on the record so discovery can look for something better.
+        threshold = cfg.get("gap_quality_threshold", 0.0)
+        if threshold and best_score < threshold:
+            self.store.record_gap(
+                task_type=task.task_type, reason="below_threshold",
+                complexity=task.effort(), context_tokens=task.context_tokens,
+                detail=json.dumps({
+                    "threshold": threshold,
+                    "best": {"engine_id": best.engine_id,
+                             "score": round(best_score, 4)}}))
 
         breakdown = {
             "weights": weights,

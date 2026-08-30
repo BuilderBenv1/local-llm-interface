@@ -271,6 +271,123 @@ async def cmd_routing(args: argparse.Namespace) -> int:
                   f"{DIM}{m['task_type']} · {m['failure_kind'] or '?'} · "
                   f"last {m['last_seen']}{RESET}")
         return 0
+
+    # ------------------------------------------- capability-gap discovery --
+    from forge.routing import discovery
+
+    if args.action == "gaps":
+        rows = store.gaps()
+        if not rows:
+            print(f"{DIM}No capability gaps recorded.{RESET}")
+            return 0
+        unscanned = set(store.unscanned_gap_task_types())
+        for g in rows:
+            flag = f" {YELLOW}unscanned{RESET}" if g["task_type"] in unscanned \
+                else ""
+            print(f"  {BOLD}{g['task_type']}{RESET} {DIM}{g['reason']} · "
+                  f"complexity {g['complexity']:.2f} · {g['created_at']}"
+                  f"{RESET}{flag}")
+        if unscanned:
+            print(f"\n{DIM}forge routing discover --task-type <t> scans for "
+                  f"candidates.{RESET}")
+        return 0
+
+    if args.action == "discover":
+        summary = await discovery.scan(store, args.task_type, limit=args.limit)
+        if summary.get("error"):
+            print(f"{RED}{summary['error']}{RESET}")
+            return 1
+        print(f"{DIM}budget {summary['budget_gb']}GB · "
+              f"{summary['rejected']} rejected{RESET}")
+        for c in summary["candidates"]:
+            print(f"  {c['rank_score']:.3f}  {BOLD}{c['repo_id']}{RESET} "
+                  f"{DIM}{c['format']}/{c['pick']} · {c['size_gb']}GB · "
+                  f"{c['license']} · id {c['candidate_id']}{RESET}")
+        if summary["candidates"]:
+            print(f"\n{DIM}forge routing stage --candidate <id> downloads one "
+                  f"into staging.{RESET}")
+        else:
+            print(f"{YELLOW}Nothing passed the filters. "
+                  f"'forge routing rejections --task-type {args.task_type}' "
+                  f"shows why.{RESET}")
+        return 0
+
+    if args.action == "rejections":
+        for c in store.candidates(task_type=args.task_type or None,
+                                  status="rejected", limit=30):
+            print(f"  {c['repo_id']}  {DIM}{c['reject_reason']}{RESET}")
+        return 0
+
+    if args.action == "stage":
+        row = await discovery.stage(store, args.candidate)
+        print(f"{GREEN}staged{RESET} {row['repo_id']} as {row['ollama_tag']} "
+              f"({row['size_gb']}GB)")
+        print(f"{DIM}forge routing bench --staged {row['staged_id']} "
+              f"benchmarks it against the active baseline.{RESET}")
+        return 0
+
+    if args.action == "bench":
+        engine = Engine()
+        try:
+            if not await engine.available():
+                print(f"{RED}Ollama is not running.{RESET}")
+                return 1
+            result = await discovery.evaluate_staged(store, args.staged,
+                                                     engine.chat)
+            pid = discovery.propose(store, args.staged,
+                                    staged_score=result["staged_score"],
+                                    baseline_engine_id=result["baseline_engine_id"],
+                                    baseline_score=result["baseline_score"])
+        finally:
+            await engine.aclose()
+        base = (f"{result['baseline_score']} ({result['baseline_engine_id']})"
+                if result["baseline_score"] is not None else "none - open gap")
+        print(f"staged {result['staged_score']}  vs  baseline {base}")
+        if pid:
+            print(f"{GREEN}Proposal {pid} is open.{RESET} "
+                  f"{DIM}forge routing approve --proposal {pid}{RESET}")
+        else:
+            print(f"{YELLOW}Did not clear the bar; staged model marked "
+                  f"rejected.{RESET}")
+        return 0
+
+    if args.action == "proposals":
+        rows = store.proposals("open")
+        if not rows:
+            print(f"{DIM}No open proposals.{RESET}")
+            return 0
+        for p in rows:
+            staged_row = store.staged_one(p["staged_id"]) or {}
+            base = (f"{p['baseline_score']:.3f} ({p['baseline_engine_id']})"
+                    if p["baseline_score"] is not None else "no active baseline")
+            print(f"  {BOLD}{staged_row.get('repo_id', '?')}{RESET}  "
+                  f"{p['task_type']} · staged {p['staged_score']:.3f} vs "
+                  f"{base} · Δ{p['delta']:+.3f}\n"
+                  f"    {DIM}{p['license']} · {p['size_gb']}GB · "
+                  f"id {p['proposal_id']}{RESET}")
+        print(f"\n{DIM}forge routing approve|decline --proposal <id>{RESET}")
+        return 0
+
+    if args.action == "approve":
+        engine = Engine()
+        try:
+            final = await discovery.approve(store, args.proposal, engine)
+        finally:
+            await engine.aclose()
+        print(f"{GREEN}Promoted.{RESET} '{final}' is now an active engine "
+              f"and will be routed to on merit.")
+        return 0
+
+    if args.action == "decline":
+        discovery.decline(store, args.proposal, args.note)
+        print("Declined. The staged model is marked rejected; "
+              "'forge routing discard --staged <id>' frees its disk.")
+        return 0
+
+    if args.action == "discard":
+        await discovery.discard(store, args.staged)
+        print("Discarded: staged tag and files removed.")
+        return 0
     return 1
 
 
@@ -302,13 +419,23 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("workflow")
 
     rt = sub.add_parser("routing",
-                        help="Capability routing: seed engines, inspect, explain.")
-    rt.add_argument("action", choices=["seed", "engines", "explain", "failures"])
+                        help="Capability routing: seed engines, inspect, "
+                             "explain, and gap-driven discovery.")
+    rt.add_argument("action", choices=[
+        "seed", "engines", "explain", "failures",
+        "gaps", "discover", "rejections", "stage", "bench",
+        "proposals", "approve", "decline", "discard"])
     rt.add_argument("--task-type", default="general")
     rt.add_argument("--complexity", default="medium",
                     help="low, medium, high, or a number 0..1")
     rt.add_argument("--context", type=int, default=4096,
                     help="tokens of context the task needs")
+    rt.add_argument("--limit", type=int, default=30,
+                    help="repos per search term a discovery scan considers")
+    rt.add_argument("--candidate", default="", help="candidate id to stage")
+    rt.add_argument("--staged", default="", help="staged model id")
+    rt.add_argument("--proposal", default="", help="proposal id to decide")
+    rt.add_argument("--note", default="", help="reviewer note on a decision")
     rt.add_argument("--db", default="", help="alternate routing database path")
 
     args = parser.parse_args(argv)

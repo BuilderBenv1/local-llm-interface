@@ -235,3 +235,114 @@ with three mechanical substitutions:
    only in memory is a run you lose") and an atomic-write habit. The
    decision/outcome tables follow it, enforced by triggers rather than
    discipline.
+
+---
+
+# Capability-gap discovery
+
+When routing notices work nothing can do - or nothing can do well - that is
+recorded and acted on, but adoption of anything new stays a human decision.
+
+```
+router: no eligible engine, or best score < gap_quality_threshold
+   |
+   v
+capability_gaps (append-only; deduplicated per task type + reason per hour)
+   |
+   v  forge routing discover --task-type <t>     (or the background sweep)
+Hugging Face scan  ->  HARD FILTERS  ->  ranked shortlist
+   |                    format / license / size    (discovery_candidates,
+   v                                                rejections recorded too)
+forge routing stage --candidate <id>
+   |   downloads into ~/.forge/staging/, imports as forge-staged/<slug> -
+   v   NEVER an engine row
+forge routing bench --staged <id>
+   |   same suite, same box, staged AND active baseline -> evaluation_log
+   v   (staged rows tagged 'staged', never 'active')
+promotion_proposals (only if the margin is beaten)
+   |
+   v  forge routing proposals / approve / decline
+approved -> tag renamed, engine row inserted, prior seeded from the benchmark
+```
+
+## The hard filters
+
+- **Format - pickle is rejected outright.** Loading a pickle is arbitrary
+  code execution, so any `.bin`/`.pt`/`.pth`/`.ckpt`/`.pkl` weight file
+  anywhere in a repo disqualifies the whole repo, even if safetensors sit
+  beside it. Allowed weight containers are **safetensors and GGUF** - the
+  brief said safetensors-only, but GGUF is the one format the Ollama runtime
+  here can execute, and it shares the no-code-on-load property; excluding it
+  would leave the pipeline unable to adopt anything runnable. This is a
+  security policy, so it lives as constants in `forge/routing/discovery.py`,
+  not in a table.
+- **License - allow-list, default deny.** The `allowed_licenses` table ships
+  with the plainly permissive set (apache-2.0, mit, bsd, cc0, cc-by). No
+  license tag means rejected. Widening it is a deliberate INSERT:
+  `INSERT INTO allowed_licenses (license, note) VALUES ('...', 'why');`
+- **Size - checked before download.** Reported file sizes are measured
+  against `staging_disk_budget_gb` minus what staging already holds, and
+  against the VRAM budget when the hardware is readable. Downloads also
+  refuse to stream past a file's declared size.
+
+Ranking (downloads, likes, recency, a bump for repos publishing benchmark
+metadata via `model-index`) orders the shortlist and does nothing else -
+those are candidate filters, not trust signals. Trust is only ever the local
+benchmark, which is why the rank weights are module constants rather than
+`routing_weights` rows: they can never influence a routing or promotion
+decision.
+
+## Benchmarks
+
+One small fixed suite per task type in `forge/routing/benchmarks.py`, scored
+mechanically (contains/regex/number/word-count, partial credit) at
+temperature 0. A task type without a registered suite cannot be scanned for
+- `scan` refuses loudly - because a candidate that cannot be evaluated could
+only ever be adopted on popularity, which is the thing this pipeline exists
+to prevent. Register a suite for a new task type with
+`benchmarks.register(Suite(task_type=..., search=[...], cases=[...]))`; a
+`Case` takes a custom `score` callable when the built-in scorers are not
+enough (executing generated code, a model judge, image metrics).
+
+Baselines run the same suite on the same box and land in the same
+`evaluation_log`, tagged `active`; staged rows are tagged `staged`.
+
+## Proposal, never auto-adoption
+
+A staged model earns a `promotion_proposals` row only by beating the active
+baseline's mean by `promotion_margin` (default 0.08) - or, when the gap had
+no engine at all, by clearing `gap_quality_threshold`. Review and decide:
+
+```
+forge routing proposals            # deltas, license, size, ids
+forge routing approve --proposal <id>
+forge routing decline --proposal <id> --note "why"
+forge routing discard --staged <id>     # free the tag and the disk
+```
+
+Approval is the single door from staged to active: the staged tag is renamed
+to its final name, an `engines` row is inserted (adapter `ollama`, enabled),
+and the benchmark score seeds its capability prior (capped at 0.9 - the log
+still gets the last word). From there the ordinary routing loop governs it.
+
+**The exception:** `autonomous_promotion` in `routing_config` lets the
+background sweep run the whole pipeline - stage, benchmark, promote - with
+no human in the loop, recording `decided_by = 'auto'` on the proposal it
+approves. It ships `0` and is meant only for sandboxed, non-client-facing
+setups:
+
+```sql
+UPDATE routing_config SET value = 1 WHERE name = 'autonomous_promotion';
+```
+
+With it off (the default, and the right setting anywhere real work runs),
+the unattended sweep only ever *scans* unanswered gaps - metadata queries,
+candidates recorded, nothing downloaded, nothing executed.
+
+## Knobs
+
+All in `routing_config`: `gap_quality_threshold`, `gap_dedup_minutes`,
+`staging_disk_budget_gb`, `discovery_shortlist`, `promotion_margin`,
+`autonomous_promotion`. The schema additions are new tables only, so the
+existing `~/.forge/routing.db` migrates in place the first time the store
+opens it.

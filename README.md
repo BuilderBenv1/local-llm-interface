@@ -86,6 +86,10 @@ files, ran the tests, and the three generated tests pass under an independent
 - **Capability routing** — run with `-m auto` and each step picks its engine
   from a SQL capability store that learns from recorded outcomes
   (see `docs/routing.md`)
+- **Gap discovery** — routing shortfalls are logged as capability gaps;
+  `forge routing discover` finds candidates (safetensors/GGUF only, licence
+  allow-list, sized before download), benchmarks them in staging, and opens
+  a proposal you approve — never auto-adopts
 - **Runs persisted** to `~/.forge/runs/<id>/` with a full event log, replayable
 
 ```

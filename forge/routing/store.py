@@ -242,3 +242,212 @@ class RoutingStore:
             args = (engine_id,)
         return [dict(r) for r in
                 self._db.execute(sql + " ORDER BY occurrences DESC", args)]
+
+    # ------------------------------------------------- capability gaps ------
+    def record_gap(self, *, task_type: str, reason: str, complexity: float = 0.5,
+                   context_tokens: int = 0, detail: str = "") -> str:
+        """Log a capability gap, deduplicated: the same task type and reason
+        inside the configured window returns the existing gap rather than
+        writing a twin, so a busy run cannot flood the log."""
+        minutes = int(self.config().get("gap_dedup_minutes", 60))
+        recent = self._db.execute(
+            "SELECT gap_id FROM capability_gaps WHERE task_type = ? AND "
+            "reason = ? AND created_at > datetime('now', ?) "
+            "ORDER BY created_at DESC LIMIT 1",
+            (task_type, reason, f"-{minutes} minutes")).fetchone()
+        if recent:
+            return recent["gap_id"]
+        gid = _new_id()
+        self._db.execute(
+            "INSERT INTO capability_gaps (gap_id, task_type, reason, "
+            "complexity, context_tokens, detail) VALUES (?, ?, ?, ?, ?, ?)",
+            (gid, task_type, reason, complexity, context_tokens, detail[:4000]))
+        self._db.commit()
+        return gid
+
+    def gaps(self, limit: int = 50) -> list[dict]:
+        return [dict(r) for r in self._db.execute(
+            "SELECT * FROM capability_gaps ORDER BY created_at DESC LIMIT ?",
+            (limit,))]
+
+    def unscanned_gap_task_types(self) -> list[str]:
+        """Task types with a gap newer than their newest discovery scan -
+        i.e. gaps nobody has looked for candidates for yet."""
+        return [r["task_type"] for r in self._db.execute(
+            "SELECT g.task_type FROM capability_gaps g "
+            "GROUP BY g.task_type "
+            "HAVING MAX(g.created_at) > COALESCE((SELECT MAX(c.created_at) "
+            "  FROM discovery_candidates c WHERE c.task_type = g.task_type), '')")]
+
+    # ---------------------------------------------------- discovery ---------
+    def add_candidate(self, *, task_type: str, repo_id: str, gap_id: str = "",
+                      license: str = "", format: str = "", pick: str = "",
+                      size_gb: float | None = None, downloads: int = 0,
+                      likes: int = 0, updated: str = "",
+                      has_benchmarks: bool = False, rank_score: float = 0.0,
+                      status: str = "shortlisted", reject_reason: str = "") -> str:
+        cid = _new_id()
+        self._db.execute(
+            "INSERT INTO discovery_candidates (candidate_id, gap_id, task_type, "
+            "repo_id, license, format, pick, size_gb, downloads, likes, updated, "
+            "has_benchmarks, rank_score, status, reject_reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (cid, gap_id or None, task_type, repo_id, license, format, pick,
+             size_gb, downloads, likes, updated, int(has_benchmarks),
+             rank_score, status, reject_reason))
+        self._db.commit()
+        return cid
+
+    def candidates(self, task_type: str | None = None,
+                   status: str | None = None, limit: int = 50) -> list[dict]:
+        sql = "SELECT * FROM discovery_candidates WHERE 1=1"
+        args: list = []
+        if task_type:
+            sql += " AND task_type = ?"
+            args.append(task_type)
+        if status:
+            sql += " AND status = ?"
+            args.append(status)
+        sql += " ORDER BY created_at DESC, rank_score DESC LIMIT ?"
+        args.append(limit)
+        return [dict(r) for r in self._db.execute(sql, args)]
+
+    def candidate(self, candidate_id: str) -> dict | None:
+        r = self._db.execute(
+            "SELECT * FROM discovery_candidates WHERE candidate_id = ?",
+            (candidate_id,)).fetchone()
+        return dict(r) if r else None
+
+    def set_candidate_status(self, candidate_id: str, status: str) -> None:
+        self._db.execute(
+            "UPDATE discovery_candidates SET status = ? WHERE candidate_id = ?",
+            (status, candidate_id))
+        self._db.commit()
+
+    # ------------------------------------------------------ staging ---------
+    def create_staged(self, *, candidate_id: str, repo_id: str, task_type: str,
+                      ollama_tag: str, path: str, size_gb: float | None,
+                      license: str) -> str:
+        sid = _new_id()
+        self._db.execute(
+            "INSERT INTO staged_models (staged_id, candidate_id, repo_id, "
+            "task_type, ollama_tag, path, size_gb, license) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (sid, candidate_id, repo_id, task_type, ollama_tag, path,
+             size_gb, license))
+        self._db.commit()
+        return sid
+
+    def staged(self, status: str | None = None) -> list[dict]:
+        sql = "SELECT * FROM staged_models"
+        args: tuple = ()
+        if status:
+            sql += " WHERE status = ?"
+            args = (status,)
+        return [dict(r) for r in
+                self._db.execute(sql + " ORDER BY created_at DESC", args)]
+
+    def staged_one(self, staged_id: str) -> dict | None:
+        r = self._db.execute("SELECT * FROM staged_models WHERE staged_id = ?",
+                             (staged_id,)).fetchone()
+        return dict(r) if r else None
+
+    def set_staged_status(self, staged_id: str, status: str,
+                          note: str = "") -> None:
+        cur = self._db.execute(
+            "UPDATE staged_models SET status = ?, "
+            "note = CASE WHEN ? = '' THEN note ELSE ? END, "
+            "updated_at = CURRENT_TIMESTAMP WHERE staged_id = ?",
+            (status, note, note, staged_id))
+        if cur.rowcount == 0:
+            raise KeyError(f"No staged model '{staged_id}'.")
+        self._db.commit()
+
+    def staging_footprint_gb(self) -> float:
+        r = self._db.execute(
+            "SELECT COALESCE(SUM(size_gb), 0) FROM staged_models "
+            "WHERE status NOT IN ('promoted', 'discarded')").fetchone()
+        return float(r[0])
+
+    # --------------------------------------------------- evaluations --------
+    def record_eval(self, *, phase: str, task_type: str, suite: str,
+                    case_id: str, score: float, engine_id: str | None = None,
+                    staged_id: str | None = None, output_sample: str = "",
+                    latency_ms: float | None = None) -> str:
+        eid = _new_id()
+        self._db.execute(
+            "INSERT INTO evaluation_log (eval_id, engine_id, staged_id, phase, "
+            "task_type, suite, case_id, score, output_sample, latency_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (eid, engine_id, staged_id, phase, task_type, suite, case_id,
+             score, output_sample[:500], latency_ms))
+        self._db.commit()
+        return eid
+
+    def eval_mean(self, *, task_type: str, suite: str,
+                  engine_id: str | None = None,
+                  staged_id: str | None = None) -> tuple[int, float]:
+        """(cases, mean score) for one subject on one suite."""
+        col, val = (("engine_id", engine_id) if engine_id
+                    else ("staged_id", staged_id))
+        r = self._db.execute(
+            f"SELECT COUNT(*), AVG(score) FROM evaluation_log "
+            f"WHERE task_type = ? AND suite = ? AND {col} = ?",
+            (task_type, suite, val)).fetchone()
+        return int(r[0]), float(r[1] or 0.0)
+
+    # ----------------------------------------------------- proposals --------
+    def create_proposal(self, *, staged_id: str, task_type: str,
+                        staged_score: float, baseline_engine_id: str | None,
+                        baseline_score: float | None, delta: float,
+                        license: str, size_gb: float | None,
+                        note: str = "") -> str:
+        pid = _new_id()
+        self._db.execute(
+            "INSERT INTO promotion_proposals (proposal_id, staged_id, task_type, "
+            "staged_score, baseline_engine_id, baseline_score, delta, license, "
+            "size_gb, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (pid, staged_id, task_type, staged_score, baseline_engine_id,
+             baseline_score, delta, license, size_gb, note))
+        self._db.commit()
+        return pid
+
+    def proposals(self, status: str | None = "open") -> list[dict]:
+        sql = "SELECT * FROM promotion_proposals"
+        args: tuple = ()
+        if status:
+            sql += " WHERE status = ?"
+            args = (status,)
+        return [dict(r) for r in
+                self._db.execute(sql + " ORDER BY created_at DESC", args)]
+
+    def proposal(self, proposal_id: str) -> dict | None:
+        r = self._db.execute(
+            "SELECT * FROM promotion_proposals WHERE proposal_id = ?",
+            (proposal_id,)).fetchone()
+        return dict(r) if r else None
+
+    def decide_proposal(self, proposal_id: str, status: str,
+                        decided_by: str, note: str = "") -> None:
+        if status not in ("approved", "declined"):
+            raise ValueError(f"'{status}' is not a proposal decision.")
+        cur = self._db.execute(
+            "UPDATE promotion_proposals SET status = ?, decided_by = ?, "
+            "decided_at = CURRENT_TIMESTAMP, "
+            "note = CASE WHEN ? = '' THEN note ELSE ? END "
+            "WHERE proposal_id = ? AND status = 'open'",
+            (status, decided_by, note, note, proposal_id))
+        if cur.rowcount == 0:
+            raise KeyError(f"No open proposal '{proposal_id}'.")
+        self._db.commit()
+
+    # ------------------------------------------------------ licenses --------
+    def allowed_licenses(self) -> set[str]:
+        return {r["license"] for r in
+                self._db.execute("SELECT license FROM allowed_licenses")}
+
+    def allow_license(self, license: str, note: str = "") -> None:
+        self._db.execute(
+            "INSERT INTO allowed_licenses (license, note) VALUES (?, ?) "
+            "ON CONFLICT (license) DO NOTHING", (license.lower(), note))
+        self._db.commit()
