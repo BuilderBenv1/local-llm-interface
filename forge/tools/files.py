@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from forge import approvals
 from forge.tools.base import Tool, ToolContext, ToolResult, ToolSpec, safe_path
 
 MAX_READ_BYTES = 400_000
@@ -143,6 +144,11 @@ class WriteFile:
                 f"'{raw_path}' was not written because it is not valid: "
                 f"{problem} Send the corrected file."))
 
+        queued = approvals.intercept(target, raw_path, str(content),
+                                     "write_file", ctx)
+        if queued is not None:
+            return queued
+
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             target.write_text(str(content), encoding="utf-8")
@@ -211,6 +217,11 @@ class EditFile:
             return ToolResult(False, error=(
                 f"That edit would break '{raw_path}': {problem} "
                 f"The file has not been changed."))
+
+        queued = approvals.intercept(target, raw_path, replaced,
+                                     "edit_file", ctx)
+        if queued is not None:
+            return queued
 
         target.write_text(replaced, encoding="utf-8")
         self._tracker.seen[str(target)] = replaced

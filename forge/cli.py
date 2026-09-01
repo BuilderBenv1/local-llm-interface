@@ -450,6 +450,53 @@ async def cmd_routing(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_approvals(args: argparse.Namespace) -> int:
+    """Pending agent writes to protected material: list, inspect, decide."""
+    from forge.approvals import ApprovalStore
+    store = ApprovalStore(args.db or None)
+    try:
+        if args.action == "list":
+            rows = store.pending()
+            if not rows:
+                print(f"{DIM}Nothing is waiting for approval.{RESET}")
+                return 0
+            for r in rows:
+                print(f"  {BOLD}{r['write_id']}{RESET}  {r['display_path']}\n"
+                      f"    {DIM}{r['reason']} · {r['tool']} · "
+                      f"by {r['requested_by'] or '?'} · {r['created_at']}{RESET}")
+            print(f"\n{DIM}forge approvals show|approve|reject --id <id>{RESET}")
+            return 0
+
+        if not args.id:
+            print(f"{RED}--id names the pending write.{RESET}")
+            return 1
+
+        if args.action == "show":
+            row = store.get(args.id)
+            if row is None:
+                print(f"{RED}No pending write '{args.id}'.{RESET}")
+                return 1
+            print(f"{BOLD}{row['display_path']}{RESET}  "
+                  f"{DIM}{row['reason']} · {row['status']}{RESET}\n")
+            print(row["diff"] or "(new file - no diff)")
+            return 0
+
+        try:
+            if args.action == "approve":
+                target = store.approve(args.id, decided_by="cli",
+                                       note=args.note)
+                print(f"{GREEN}Applied.{RESET} {target}")
+            else:
+                store.reject(args.id, decided_by="cli", note=args.note)
+                print("Rejected. The file was never changed.")
+        except KeyError as e:
+            print(f"{RED}{e.args[0]}{RESET}")
+            return 1
+        return 0
+    finally:
+        store.close()
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
         wf = load(args.workflow)
@@ -503,6 +550,14 @@ def main(argv: list[str] | None = None) -> int:
     rt.add_argument("--note", default="", help="reviewer note on a decision")
     rt.add_argument("--db", default="", help="alternate routing database path")
 
+    ap = sub.add_parser("approvals",
+                        help="Agent writes to protected files, held for you.")
+    ap.add_argument("action", nargs="?", default="list",
+                    choices=["list", "show", "approve", "reject"])
+    ap.add_argument("--id", default="", help="pending write id")
+    ap.add_argument("--note", default="", help="note on the decision")
+    ap.add_argument("--db", default="", help="alternate state database path")
+
     args = parser.parse_args(argv)
     if args.command == "run":
         return asyncio.run(cmd_run(args))
@@ -514,6 +569,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_validate(args)
     if args.command == "routing":
         return asyncio.run(cmd_routing(args))
+    if args.command == "approvals":
+        return cmd_approvals(args)
     return 1
 
 

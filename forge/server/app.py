@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from forge import chat as chatmod
 from forge import claude_code
+from forge.approvals import ApprovalStore
 from forge import kimi as kimimod
 from forge import discover, hub, profile as profiles, pull
 from forge import library
@@ -739,6 +740,37 @@ def create_app() -> FastAPI:
     @app.get("/api/suggestion/{wid}")
     async def suggestion(wid: str) -> dict:
         return library.suggestion_for(wid) or {}
+
+    # ----------------------------------------------------------- approvals --
+    @app.get("/api/approvals")
+    async def approvals_open() -> list[dict]:
+        """Open agent proposals against protected files. `proposed` is elided
+        - the diff is the readable form; approval applies the stored content."""
+        store = ApprovalStore()
+        try:
+            return [{k: v for k, v in row.items() if k != "proposed"}
+                    for row in store.pending()]
+        finally:
+            store.close()
+
+    @app.post("/api/approvals/{write_id}")
+    async def approvals_decide(write_id: str, payload: dict) -> dict:
+        decision = str(payload.get("decision") or "")
+        if decision not in ("approve", "reject"):
+            raise HTTPException(400, "decision must be approve or reject.")
+        store = ApprovalStore()
+        try:
+            if decision == "approve":
+                target = store.approve(write_id, decided_by="ui",
+                                       note=str(payload.get("note") or ""))
+                return {"ok": True, "applied": str(target)}
+            store.reject(write_id, decided_by="ui",
+                         note=str(payload.get("note") or ""))
+            return {"ok": True, "applied": ""}
+        except KeyError as e:
+            raise HTTPException(404, str(e.args[0]))
+        finally:
+            store.close()
 
     # ------------------------------------------------------------- static --
     @app.get("/")
