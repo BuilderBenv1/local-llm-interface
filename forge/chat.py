@@ -23,6 +23,7 @@ from forge.harness.agent import (NO_TOOLS_LEFT, STUCK, clean_reply,
                                  _build_system)
 from forge import claude_code
 from forge import kimi as kimimod
+from forge import spill
 from forge.llm import Engine, estimate_tokens
 from forge.tools.base import Tool, ToolContext, ToolResult
 
@@ -214,6 +215,10 @@ async def send(
             await on_event("compacting", {"turns": len(chat.messages)})
 
     by_name = {t.spec.name: t for t in tools}
+    if tools:
+        # Callable but unadvertised, same as the workflow loop: the spillover
+        # stub introduces it when a stored result exists.
+        by_name.setdefault("fetch_stored_result", spill.FetchStoredResult())
     messages = _build_messages(chat, tools)
     used_tools: list[dict] = []
     fail_streak: dict[str, int] = {}
@@ -262,7 +267,7 @@ async def send(
                                          "error": outcome.error})
 
         fail_streak[name] = 0 if outcome.ok else fail_streak.get(name, 0) + 1
-        parts = [f"Result of {name}:", "", outcome.for_model()]
+        parts = [f"Result of {name}:", "", spill.render(outcome, name, ctx)]
         if fail_streak.get(name, 0) >= 3:
             parts += ["", STUCK.format(tool=name, n=fail_streak[name])]
             fail_streak[name] = 0

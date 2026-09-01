@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from forge import spill
 from forge.llm import Engine
 from forge.tools.base import Tool, ToolContext, ToolResult, parse_args
 
@@ -162,6 +163,11 @@ async def run_agent(
     on_event: Callable[[str, dict], Awaitable[None]] | None = None,
 ) -> AgentResult:
     by_name = {t.spec.name: t for t in tools}
+    if tools:
+        # Callable but not advertised: the spillover stub teaches its use at
+        # the moment a stored result exists, and until then one more tool
+        # would only dilute tool selection on small models.
+        by_name.setdefault("fetch_stored_result", spill.FetchStoredResult())
     messages = [
         {"role": "system", "content": _build_system(role_prompt, tools)},
         {"role": "user", "content": task},
@@ -258,8 +264,9 @@ async def run_agent(
 
         remaining = max_tool_calls - result.tool_calls
         footer = f"\n\n({remaining} tool calls remaining)" if remaining <= 3 else ""
+        rendered = spill.render(outcome, name, ctx)
         messages.append({"role": "user",
-                         "content": f"Result of {name}:\n\n{outcome.for_model()}{footer}"})
+                         "content": f"Result of {name}:\n\n{rendered}{footer}"})
 
     result.hit_limit = True
     return result
