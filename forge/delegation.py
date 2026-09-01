@@ -305,7 +305,8 @@ class Delegate:
         control = AgentControl()
         child_ctx = ToolContext(workspace=ctx.workspace,
                                 run_id=f"{ctx.run_id}/child/{child_id}",
-                                emit=ctx.emit)
+                                emit=ctx.emit,
+                                settings={"agent": agent_name})
         handle = ChildHandle(child_id, agent_name, control)
         handle.task = asyncio.create_task(_run_child(
             self._runner, child_id, control, definition, model, task_text,

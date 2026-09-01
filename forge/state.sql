@@ -133,3 +133,25 @@ CREATE TABLE IF NOT EXISTS children (
 
 CREATE INDEX IF NOT EXISTS idx_children_parent
     ON children (parent_run_id, started_at);
+
+-- ---------------------------------------------------------------------------
+-- Peer messages between agent handles. Persistence first, then delivery:
+-- a row exists the moment peer_send returns, and delivered_at is set when
+-- the message is injected into a run of the addressed agent - never before.
+-- An agent's canonical thread is every row it sent or received, so a
+-- message and its reply land in both participants' threads by construction.
+CREATE TABLE IF NOT EXISTS peer_messages (
+    msg_id       TEXT PRIMARY KEY,
+    from_agent   TEXT NOT NULL,
+    to_agent     TEXT NOT NULL,
+    body         TEXT NOT NULL,
+    in_reply_to  TEXT REFERENCES peer_messages (msg_id),
+    run_id       TEXT NOT NULL DEFAULT '',   -- the sender's run
+    delivered_at TEXT,
+    created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_peer_inbox
+    ON peer_messages (to_agent, delivered_at);
+CREATE INDEX IF NOT EXISTS idx_peer_from
+    ON peer_messages (from_agent, created_at);

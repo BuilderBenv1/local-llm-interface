@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from forge import delegation
+from forge import delegation, peers
 from forge.agents import AgentDef
 from forge.library import load_agents
 from forge.harness import agent as agent_node
@@ -442,10 +442,19 @@ class Runner:
             raise RuntimeError("No model is configured for this step.")
 
         task = self.resolve(node, node.prompt)
+        # Peer messages addressed to this agent handle: injected the moment
+        # a node for the handle starts, and marked delivered right here -
+        # the send persisted long before, so a crash cannot lose the message.
+        inbox = peers.deliver(definition.name)
+        if inbox:
+            task = peers.render_inbox(inbox) + "\n\n" + task
+            await self.log.emit("node.inbox", {"id": node.id,
+                                               "count": len(inbox)})
         ctx = ToolContext(
             workspace=self.workspace, run_id=self.state.id,
             emit=lambda kind, data: self.log.emit(f"node.{kind}",
                                                   {"id": node.id, **data}),
+            settings={"agent": definition.name},
         )
 
         async def on_event(kind: str, data: dict) -> None:

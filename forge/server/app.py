@@ -861,6 +861,26 @@ def create_app() -> FastAPI:
         finally:
             store.close()
 
+    # -------------------------------------------------------------- peers --
+    @app.get("/api/peers")
+    async def peers_handles() -> list[dict]:
+        """Every agent handle that has sent or received, read-only."""
+        from forge.peers import PeerStore
+        store = PeerStore()
+        try:
+            return store.handles()
+        finally:
+            store.close()
+
+    @app.get("/api/peers/{agent}")
+    async def peers_thread(agent: str) -> list[dict]:
+        from forge.peers import PeerStore
+        store = PeerStore()
+        try:
+            return store.thread(agent)
+        finally:
+            store.close()
+
     # ----------------------------------------------------------- approvals --
     @app.get("/api/approvals")
     async def approvals_open() -> list[dict]:

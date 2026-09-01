@@ -627,6 +627,38 @@ async def cmd_jobs(args: argparse.Namespace) -> int:
         store.close()
 
 
+def cmd_peers(args: argparse.Namespace) -> int:
+    """Cross-agent message threads, read-only."""
+    from forge.peers import PeerStore
+    store = PeerStore(args.db or None)
+    try:
+        if not args.agent:
+            rows = store.handles()
+            if not rows:
+                print(f"{DIM}No peer messages yet.{RESET}")
+                return 0
+            for r in rows:
+                waiting = (f" · {YELLOW}{r['waiting']} waiting{RESET}"
+                           if r["waiting"] else "")
+                print(f"  {BOLD}{r['agent']}{RESET}  "
+                      f"{DIM}{r['messages']} messages{RESET}{waiting}")
+            print(f"\n{DIM}forge peers <agent> shows a thread.{RESET}")
+            return 0
+        rows = store.thread(args.agent)
+        if not rows:
+            print(f"{DIM}No messages involve '{args.agent}'.{RESET}")
+            return 0
+        for m in rows:
+            arrow = (f"{m['from_agent']} → {m['to_agent']}")
+            reply = f" (re {m['in_reply_to']})" if m["in_reply_to"] else ""
+            mark = "" if m["delivered_at"] else f" {YELLOW}undelivered{RESET}"
+            print(f"  {DIM}{m['created_at']}{RESET} {BOLD}{arrow}{RESET}"
+                  f"{reply}{mark}\n    {m['body']}")
+        return 0
+    finally:
+        store.close()
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
         wf = load(args.workflow)
@@ -698,6 +730,12 @@ def main(argv: list[str] | None = None) -> int:
     jb.add_argument("--id", default="", help="job id")
     jb.add_argument("--db", default="", help="alternate state database path")
 
+    pe = sub.add_parser("peers", help="Cross-agent message threads, "
+                                      "read-only.")
+    pe.add_argument("agent", nargs="?", default="",
+                    help="agent handle whose thread to show")
+    pe.add_argument("--db", default="", help="alternate state database path")
+
     ap = sub.add_parser("approvals",
                         help="Agent writes to protected files, held for you.")
     ap.add_argument("action", nargs="?", default="list",
@@ -719,6 +757,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(cmd_routing(args))
     if args.command == "jobs":
         return asyncio.run(cmd_jobs(args))
+    if args.command == "peers":
+        return cmd_peers(args)
     if args.command == "approvals":
         return cmd_approvals(args)
     return 1

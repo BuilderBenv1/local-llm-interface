@@ -1,0 +1,161 @@
+"""Peer messaging: persistence first, delivery when the handle next runs.
+
+What is pinned here, and why it matters:
+  * a sent message is a durable row BEFORE anyone sees it, and delivery
+    only marks it - never moves or rewrites it
+  * a handle's canonical thread holds its inbound messages and its replies,
+    so one exchange is visible from both sides
+  * end to end through the real runner: agent A messages agent B mid-run;
+    B's node starts, gets the message injected, replies with reply_to; the
+    reply is queued for A and both threads show the whole exchange
+  * replying to a message that does not exist is refused; so is messaging
+    your own handle
+"""
+import asyncio
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import forge.state as state                                        # noqa: E402
+
+tmp = Path(tempfile.mkdtemp())
+state.DB_PATH = tmp / "state.db"
+
+import re                                                          # noqa: E402
+
+from forge import peers                                            # noqa: E402
+from forge.harness.graph import load                               # noqa: E402
+from forge.harness.runner import Runner                            # noqa: E402
+from forge.tools.base import ToolContext                           # noqa: E402
+from forge.tools.registry import build_registry                    # noqa: E402
+
+fails = []
+
+
+def check(label, ok, detail=""):
+    print(f"  {'PASS' if ok else 'FAIL'}  {label}{'' if ok else '  ' + detail}")
+    if not ok:
+        fails.append(label)
+
+
+print("persistence first")
+store = peers.PeerStore()
+msg = store.send(from_agent="planner", to_agent="builder",
+                 body="Use the small model.", run_id="r1")
+row = store.thread("builder")[0]
+check("row exists before any delivery", row["msg_id"] == msg
+      and row["delivered_at"] is None)
+check("sender's thread shows it too",
+      store.thread("planner")[0]["msg_id"] == msg)
+inbox = store.undelivered("builder")
+check("waiting for the recipient", [m["msg_id"] for m in inbox] == [msg])
+store.mark_delivered([msg])
+check("delivery only marks",
+      store.undelivered("builder") == []
+      and store.thread("builder")[0]["body"] == "Use the small model.")
+
+print("\nthe tool refuses nonsense")
+ctx = ToolContext(workspace=tmp, run_id="r1", settings={"agent": "planner"})
+tool = peers.PeerSend()
+selfie = asyncio.run(tool.run({"to": "planner", "message": "hi me"}, ctx))
+check("own handle refused", not selfie.ok and "your own handle" in selfie.error)
+ghost = asyncio.run(tool.run({"to": "builder", "message": "re",
+                              "reply_to": "nope"}, ctx))
+check("reply to a ghost refused", not ghost.ok
+      and "No message" in ghost.error)
+
+print("\nend to end: a message crosses two agent nodes")
+
+
+class FakeCompletion:
+    def __init__(self, text):
+        self.text = text
+        self.prompt_tokens = 10
+        self.output_tokens = 5
+        self.truncated = False
+        self.context_wall = False
+
+
+class FakeEngine:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.seen = []
+
+    async def chat(self, model, messages, **kw):
+        self.seen.append([dict(m) for m in messages])
+        r = self.replies.pop(0)
+        return FakeCompletion(r(messages) if callable(r) else r)
+
+
+(tmp / "wf").mkdir()
+(tmp / "wf" / "chatter.yaml").write_text("""\
+name: Peer chatter
+nodes:
+  - id: plan
+    kind: agent
+    agent: planner
+    tools: [peer_send]
+    max_tool_calls: 2
+    prompt: |
+      Tell the reviewer what to check.
+  - id: review
+    kind: agent
+    agent: reviewer
+    needs: [plan]
+    tools: [peer_send]
+    max_tool_calls: 2
+    prompt: |
+      Handle your messages.
+""", encoding="utf-8")
+
+
+def reviewer_reply(messages):
+    task = messages[1]["content"]
+    m = re.search(r"\[([0-9a-f]{12})\] from planner: Check stand 4", task)
+    if not m:
+        return f"NO MESSAGE INJECTED: {task[:200]}"
+    return (f"```tool\nname: peer_send\nto: planner\n"
+            f"message: Stand 4 is fine\nreply_to: {m.group(1)}\n```")
+
+
+engine = FakeEngine([
+    "```tool\nname: peer_send\nto: reviewer\nmessage: Check stand 4\n```",
+    "Told the reviewer.",
+    reviewer_reply,
+    "All handled.",
+])
+workspace = tmp / "run" / "workspace"
+runner = Runner(load(tmp / "wf" / "chatter.yaml"), engine=engine,
+                tools=build_registry(workspace), workspace=workspace,
+                run_dir=tmp / "run", default_model="fake-model")
+run_state = asyncio.run(runner.run())
+check("run finished", run_state.status == "done", run_state.error)
+
+reviewer_task = engine.seen[2][1]["content"]
+check("message injected into the reviewer's node",
+      "Messages from other agents" in reviewer_task
+      and "Check stand 4" in reviewer_task)
+
+thread_r = peers.PeerStore().thread("reviewer")
+bodies = [(m["from_agent"], m["to_agent"], m["body"]) for m in thread_r]
+check("reviewer's thread holds both sides",
+      ("planner", "reviewer", "Check stand 4") in bodies
+      and ("reviewer", "planner", "Stand 4 is fine") in bodies, str(bodies))
+original = next(m for m in thread_r if m["body"] == "Check stand 4")
+reply = next(m for m in thread_r if m["body"] == "Stand 4 is fine")
+check("delivery recorded on injection", original["delivered_at"] is not None)
+check("reply is threaded", reply["in_reply_to"] == original["msg_id"])
+check("reply waits for the planner's next run",
+      [m["msg_id"] for m in store.undelivered("planner")]
+      == [reply["msg_id"]])
+check("planner's thread shows the exchange",
+      len(store.thread("planner")) >= 3)
+handles = {h["agent"]: h for h in store.handles()}
+check("handles listing counts the waiting reply",
+      handles["planner"]["waiting"] == 1, str(handles.get("planner")))
+store.close()
+
+print("\nOK" if not fails else f"\n{len(fails)} FAILURES: {fails}")
+sys.exit(1 if fails else 0)
