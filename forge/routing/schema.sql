@@ -365,6 +365,33 @@ INSERT OR IGNORE INTO allowed_licenses (license, note) VALUES
     ('cc0-1.0',      'public domain'),
     ('cc-by-4.0',    'attribution');
 
+-- ===========================================================================
+-- Operator overrides: metadata patching that is applied LAST.
+-- ===========================================================================
+
+-- One row per patched engine. Discovered and catalogue metadata is a guess
+-- made by code - a vendor card overstates a context window, /api/show lies
+-- about a capability - while a row here is a decision made by a person, so
+-- wherever both exist the row wins. It wins structurally, not by call
+-- ordering: patches are applied at read time inside RoutingStore.engines(),
+-- the one path every reader takes, so no seed, sweep or promotion can write
+-- around them. NULL means "this field is not overridden". Deliberately no
+-- foreign key to engines: a patch may be written before the model it patches
+-- is discovered, and must still win the day the model lands.
+CREATE TABLE IF NOT EXISTS model_overrides (
+    engine_id         TEXT PRIMARY KEY,
+    context_window    INTEGER CHECK (context_window    IS NULL OR context_window    > 0),
+    max_output_tokens INTEGER CHECK (max_output_tokens IS NULL OR max_output_tokens > 0),
+    supports_tools    INTEGER CHECK (supports_tools    IS NULL OR supports_tools    IN (0, 1)),
+    supports_thinking INTEGER CHECK (supports_thinking IS NULL OR supports_thinking IN (0, 1)),
+    cost_in_per_mtok  REAL    CHECK (cost_in_per_mtok  IS NULL OR cost_in_per_mtok  >= 0),
+    cost_out_per_mtok REAL    CHECK (cost_out_per_mtok IS NULL OR cost_out_per_mtok >= 0),
+    cost_per_call     REAL    CHECK (cost_per_call     IS NULL OR cost_per_call     >= 0),
+    note              TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 INSERT OR IGNORE INTO routing_config (name, value, description) VALUES
     ('gap_quality_threshold',  0.35, 'Best eligible score below this logs a below_threshold capability gap (the task still routes).'),
     ('gap_dedup_minutes',      60,   'A gap identical in task type and reason within this window is not logged again.'),

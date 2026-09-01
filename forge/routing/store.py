@@ -11,6 +11,7 @@ neither touches code.
 """
 from __future__ import annotations
 
+import logging
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -19,6 +20,17 @@ from typing import Any
 
 DB_PATH = Path.home() / ".forge" / "routing.db"
 SCHEMA = Path(__file__).parent / "schema.sql"
+
+log = logging.getLogger(__name__)
+
+# What a model_overrides row may patch. Everything else on an engine row -
+# adapter, status, lifecycle - is a decision the store's own methods manage,
+# not metadata to correct.
+OVERRIDABLE = frozenset({
+    "context_window", "max_output_tokens", "supports_tools",
+    "supports_thinking", "cost_in_per_mtok", "cost_out_per_mtok",
+    "cost_per_call",
+})
 
 
 def _new_id() -> str:
@@ -54,6 +66,7 @@ class RoutingStore:
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.executescript(SCHEMA.read_text(encoding="utf-8"))
         self._db.commit()
+        self._overrides_logged: set[str] = set()
 
     def close(self) -> None:
         self._db.close()
@@ -114,22 +127,92 @@ class RoutingStore:
         if status:
             sql += " WHERE status = ?"
             args = (status,)
+        # Overrides are applied here, at read time, and nowhere else. This is
+        # the whole design: every writer - seed, discovery promotion, a manual
+        # upsert - writes the engines table, and every reader comes through
+        # this method, so a patch wins no matter who wrote last.
+        patches = self.override_patches()
         out = []
         for r in self._db.execute(sql + " ORDER BY engine_id", args):
+            row = dict(r)
+            patch = patches.get(row["engine_id"])
+            if patch:
+                row.update(patch)
+                self._log_override(row["engine_id"], patch)
             out.append(EngineRow(
-                engine_id=r["engine_id"], label=r["label"], adapter=r["adapter"],
-                context_window=r["context_window"],
-                max_output_tokens=r["max_output_tokens"],
-                supports_tools=bool(r["supports_tools"]),
-                supports_thinking=bool(r["supports_thinking"]),
-                cost_in_per_mtok=r["cost_in_per_mtok"],
-                cost_out_per_mtok=r["cost_out_per_mtok"],
-                cost_per_call=r["cost_per_call"],
-                latency_first_ms=r["latency_first_ms"],
-                tokens_per_second=r["tokens_per_second"],
-                status=r["status"], replaced_by=r["replaced_by"],
-                notes=r["notes"]))
+                engine_id=row["engine_id"], label=row["label"],
+                adapter=row["adapter"],
+                context_window=row["context_window"],
+                max_output_tokens=row["max_output_tokens"],
+                supports_tools=bool(row["supports_tools"]),
+                supports_thinking=bool(row["supports_thinking"]),
+                cost_in_per_mtok=row["cost_in_per_mtok"],
+                cost_out_per_mtok=row["cost_out_per_mtok"],
+                cost_per_call=row["cost_per_call"],
+                latency_first_ms=row["latency_first_ms"],
+                tokens_per_second=row["tokens_per_second"],
+                status=row["status"], replaced_by=row["replaced_by"],
+                notes=row["notes"]))
         return out
+
+    # -------------------------------------------------------------- overrides --
+    def set_override(self, engine_id: str, *, note: str = "",
+                     **fields: Any) -> None:
+        """Patch discovered/catalogue metadata for one engine, durably.
+
+        No FK check on engine_id: an override may be written before the model
+        it corrects is discovered, and applies the moment the row appears.
+        Fields not named keep any previously overridden value (merge, not
+        replace), so patching a price does not un-patch a context window.
+        """
+        bad = set(fields) - OVERRIDABLE
+        if bad:
+            raise ValueError(
+                f"Not overridable: {', '.join(sorted(bad))}. "
+                f"Overridable fields: {', '.join(sorted(OVERRIDABLE))}.")
+        if not fields:
+            raise ValueError("An override needs at least one field.")
+        cols: dict[str, Any] = {"engine_id": engine_id, **fields}
+        if note:
+            cols["note"] = note
+        names = ", ".join(cols)
+        marks = ", ".join("?" for _ in cols)
+        assigns = ", ".join(f"{k} = excluded.{k}" for k in cols
+                            if k != "engine_id")
+        self._db.execute(
+            f"INSERT INTO model_overrides ({names}) VALUES ({marks}) "
+            f"ON CONFLICT (engine_id) DO UPDATE SET {assigns}, "
+            f"updated_at = CURRENT_TIMESTAMP", tuple(cols.values()))
+        self._db.commit()
+        self._overrides_logged.discard(engine_id)   # re-log the new values
+
+    def clear_override(self, engine_id: str) -> None:
+        cur = self._db.execute(
+            "DELETE FROM model_overrides WHERE engine_id = ?", (engine_id,))
+        if cur.rowcount == 0:
+            raise KeyError(f"No override exists for '{engine_id}'.")
+        self._db.commit()
+
+    def overrides(self) -> list[dict]:
+        """Full override rows, for display surfaces."""
+        return [dict(r) for r in self._db.execute(
+            "SELECT * FROM model_overrides ORDER BY engine_id")]
+
+    def override_patches(self) -> dict[str, dict[str, Any]]:
+        """engine_id -> {field: value} for every non-NULL overridden field."""
+        return {r["engine_id"]:
+                {k: r[k] for k in OVERRIDABLE if r[k] is not None}
+                for r in self._db.execute("SELECT * FROM model_overrides")}
+
+    def _log_override(self, engine_id: str, patch: dict[str, Any]) -> None:
+        """Say, once per store instance, that a patch is in effect - loud
+        enough to explain a surprising routing decision, quiet enough not to
+        repeat on every read."""
+        if engine_id in self._overrides_logged:
+            return
+        self._overrides_logged.add(engine_id)
+        log.info("model override applied to %s: %s", engine_id,
+                 ", ".join(f"{k}={v}" for k, v in sorted(patch.items())))
 
     # --------------------------------------------------------- capabilities --
     def set_capability(self, engine_id: str, task_type: str, prior: float,
