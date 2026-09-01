@@ -90,6 +90,21 @@ files, ran the tests, and the three generated tests pass under an independent
   `forge routing discover` finds candidates (safetensors/GGUF only, licence
   allow-list, sized before download), benchmarks them in staging, and opens
   a proposal you approve — never auto-adopts
+- **Model overrides** — `forge routing override` patches discovered metadata
+  (context window, pricing, capability flags) and wins over every re-seed
+- **Protected writes** — an agent that tries to rewrite its own standing
+  orders (agents/, workflows/, templates/, ~/.forge) is queued for your
+  approval (`forge approvals`), never applied silently
+- **Result spillover** — oversized tool results are stored whole and stubbed
+  in context; agents page through them with `fetch_stored_result`
+- **Scheduled jobs** — `forge jobs add --every 30m` runs a workflow on a
+  clock, with per-job memory, continuity, a notepad, and a monitor mode
+  that skips the LLM entirely when the observed input has not changed
+- **Delegation** — an agent can `delegate` to another, then `steer`, `stop`
+  or `collect` it, with token cost in every result and optional
+  output-schema validation
+- **Peer messaging** — agents message each other by handle (`peer_send`);
+  every thread is durable and inspectable (`forge peers`)
 - **Runs persisted** to `~/.forge/runs/<id>/` with a full event log, replayable
 
 ```
@@ -126,7 +141,7 @@ first principles.
 
 ## Not built yet
 
-Triggers (cron, file-watch, webhook), MCP servers, browser automation,
+File-watch and webhook triggers, MCP servers, browser automation,
 sub-workflows.
 
 ## Requirements
@@ -144,6 +159,12 @@ pip install -r requirements.txt
 forge/
   llm.py            Ollama engine: the guard, continuation, stitching
   agents.py         role definitions
+  state.py          shared state store (~/.forge/state.db) + state.sql
+  approvals.py      protected instruction writes
+  spill.py          tool-result spillover
+  jobs.py           scheduled jobs: memory, continuity, monitor mode
+  delegation.py     live subagent orchestration
+  peers.py          peer messaging between agent handles
   routing/          capability store (SQL) + the model-aware router
   harness/
     graph.py        workflow DAG, validation, mini-YAML reader
