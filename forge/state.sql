@@ -107,3 +107,29 @@ CREATE TABLE IF NOT EXISTS job_runs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_job_runs_job ON job_runs (job_id, started_at);
+
+-- ---------------------------------------------------------------------------
+-- Delegated children: one row per subagent an orchestrating agent spawned.
+-- The live handle (steer queue, stop flag, asyncio task) is in-process on
+-- the Runner; this table is the durable registry - status, output, token
+-- cost - and is what list_children and the API read after the fact.
+-- 'invalid' means the child finished but its output failed the declared
+-- output_schema even after the one retry.
+CREATE TABLE IF NOT EXISTS children (
+    child_id      TEXT PRIMARY KEY,
+    parent_run_id TEXT NOT NULL,
+    agent         TEXT NOT NULL,
+    task          TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'running'
+                  CHECK (status IN ('running', 'done', 'failed', 'stopped',
+                                    'invalid')),
+    output        TEXT NOT NULL DEFAULT '',
+    error         TEXT NOT NULL DEFAULT '',
+    tokens_in     INTEGER NOT NULL DEFAULT 0,
+    tokens_out    INTEGER NOT NULL DEFAULT 0,
+    started_at    REAL NOT NULL,
+    ended_at      REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_children_parent
+    ON children (parent_run_id, started_at);

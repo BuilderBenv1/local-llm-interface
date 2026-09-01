@@ -82,8 +82,26 @@ class AgentResult:
     steps: list[dict] = field(default_factory=list)
     truncated: bool = False
     hit_limit: bool = False
+    stopped: bool = False            # terminated from outside, text is partial
     prompt_tokens: int = 0
     output_tokens: int = 0
+
+
+@dataclass
+class AgentControl:
+    """A live handle into a running loop, for delegation.
+
+    Everything lands at a turn boundary - the loop never interrupts a
+    completion in flight. steer messages are injected before the next
+    request; stop ends the loop with whatever partial output exists; the
+    counters and partial are the loop reporting outward, so an orchestrator
+    can see cost and progress while the child is still going.
+    """
+    steer: list[str] = field(default_factory=list)
+    stop: bool = False
+    partial: str = ""
+    tokens_in: int = 0
+    tokens_out: int = 0
 
 
 def _build_system(role_prompt: str, tools: list[Tool]) -> str:
@@ -161,6 +179,7 @@ async def run_agent(
     temperature: float = 0.3,
     on_text: Callable[[str], None] | None = None,
     on_event: Callable[[str, dict], Awaitable[None]] | None = None,
+    control: AgentControl | None = None,
 ) -> AgentResult:
     by_name = {t.spec.name: t for t in tools}
     if tools:
@@ -179,6 +198,16 @@ async def run_agent(
     fail_streak: dict[str, int] = {}
 
     for turn in range(max_tool_calls + 1):
+        if control is not None:
+            if control.stop:
+                result.text = result.text or control.partial
+                result.stopped = True
+                return result
+            while control.steer:
+                messages.append({"role": "user", "content": (
+                    "[Course correction from your orchestrator - take it "
+                    "into account before continuing]\n"
+                    + control.steer.pop(0))})
         forced = turn == max_tool_calls          # the landing: no tools left
         if forced and tools:
             messages.append({"role": "user", "content": NO_TOOLS_LEFT})
@@ -196,6 +225,12 @@ async def run_agent(
             result.truncated = True
 
         reply = clean_reply(completion.text)
+        if control is not None:
+            control.tokens_in = result.prompt_tokens
+            control.tokens_out = result.output_tokens
+            visible = strip_tool_calls(reply)
+            if visible:
+                control.partial = visible
         call = None if forced else extract_tool_call(reply)
 
         if call is None:

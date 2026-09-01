@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from forge import delegation
 from forge.agents import AgentDef
 from forge.library import load_agents
 from forge.harness import agent as agent_node
@@ -134,6 +135,11 @@ class Runner:
         self.monitor = monitor
         self.monitor_hash = monitor_hash
         self.observed_hash = ""
+        # Delegated children, by id. The orchestrator tools are registered
+        # here because only the runner can bind them to this run's engine
+        # and agent library; nodes still opt in per-node via `tools:`.
+        self.children: dict[str, delegation.ChildHandle] = {}
+        delegation.register_tools(self.tools, self)
         self.state = RunState(id=run_dir.name, workflow=workflow.name,
                               workflow_id=workflow_id, model=default_model,
                               context_window=context_window,
@@ -306,6 +312,7 @@ class Runner:
             self.state.error = str(e)
             await self.log.emit("run.error", {"message": str(e)})
 
+        await delegation.reap(self)
         if self.state.status == "running":
             failed = [n for n in self.wf.nodes if n.status == "failed"]
             self.state.status = "failed" if failed else "done"
