@@ -23,6 +23,7 @@ from forge.harness.agent import (NO_TOOLS_LEFT, STUCK, clean_reply,
                                  _build_system)
 from forge import claude_code
 from forge import kimi as kimimod
+from forge import moa
 from forge import spill
 from forge.llm import Engine, estimate_tokens
 from forge.tools.base import Tool, ToolContext, ToolResult
@@ -194,6 +195,18 @@ async def send(
     if chat.title == "New chat":
         chat.title = (text.strip().splitlines()[0] or "Chat")[:60]
 
+    if moa.is_moa(model):
+        config = moa.config_for(model)     # unknown mixture fails loudly here
+        if tools:
+            # Tool turns bypass the mixture: the aggregator answers alone,
+            # through whichever dispatch below owns it.
+            model = config["aggregator"]
+        else:
+            return await _send_moa(chat, text, model=model, engine=engine,
+                                   context_window=context_window,
+                                   max_output_tokens=max_output_tokens,
+                                   on_text=on_text, on_event=on_event)
+
     if claude_code.is_claude(model):
         return await _send_claude(chat, text, model=model, tools=tools,
                                   on_text=on_text, on_event=on_event)
@@ -274,6 +287,39 @@ async def send(
         messages.append({"role": "user", "content": "\n".join(parts)})
 
     message = Message("assistant", reply, tools=used_tools)
+    chat.messages.append(message)
+    save(chat)
+    return message
+
+
+async def _send_moa(
+    chat: Chat,
+    text: str,
+    *,
+    model: str,
+    engine: Engine,
+    context_window: int,
+    max_output_tokens: int,
+    on_text: Callable[[str], None] | None = None,
+    on_event: Callable[[str, dict], Awaitable[None]] | None = None,
+) -> Message:
+    """A turn answered by a mixture: references in parallel, one aggregator.
+
+    Like the hosted engines, no compaction happens here - the references see
+    the same conversation the aggregator does, as it stands. Only the
+    aggregator streams; the cost recorded on the message is the whole
+    group's, because that is what the turn actually cost.
+    """
+    if on_event:
+        await on_event("engine", {"engine": "moa", "model": model})
+    messages = _build_messages(chat, [])
+    completion = await moa.chat(
+        engine, model, messages, num_ctx=context_window,
+        num_predict=max_output_tokens, temperature=0.4,
+        on_text=on_text, requested_by=chat.id)
+    message = Message("assistant", completion.text.strip() or "(no reply)",
+                      engine="moa", model=model,
+                      cost=getattr(completion, "moa_cost", 0.0))
     chat.messages.append(message)
     save(chat)
     return message

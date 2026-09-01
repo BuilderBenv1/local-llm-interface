@@ -105,6 +105,10 @@ files, ran the tests, and the three generated tests pass under an independent
   output-schema validation
 - **Peer messaging** — agents message each other by handle (`peer_send`);
   every thread is durable and inspectable (`forge peers`)
+- **MoA virtual engines** — `moa:<name>` fans a prompt to several reference
+  models in parallel and one aggregator synthesises the answer; tool turns
+  bypass to the aggregator, and `forge moa calls` shows the true per-call
+  cost against a single-model run
 - **Runs persisted** to `~/.forge/runs/<id>/` with a full event log, replayable
 
 ```
@@ -165,6 +169,7 @@ forge/
   jobs.py           scheduled jobs: memory, continuity, monitor mode
   delegation.py     live subagent orchestration
   peers.py          peer messaging between agent handles
+  moa.py            Mixture-of-Agents virtual engines
   routing/          capability store (SQL) + the model-aware router
   harness/
     graph.py        workflow DAG, validation, mini-YAML reader

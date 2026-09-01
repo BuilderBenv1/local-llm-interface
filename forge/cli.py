@@ -627,6 +627,86 @@ async def cmd_jobs(args: argparse.Namespace) -> int:
         store.close()
 
 
+def cmd_moa(args: argparse.Namespace) -> int:
+    """Mixture-of-Agents virtual engines: define, inspect, cost."""
+    import json as _json
+
+    from forge import moa as moamod
+    from forge.routing import RoutingStore
+    store = RoutingStore(args.db) if args.db else RoutingStore()
+    try:
+        if args.action == "add":
+            refs = [r.strip() for r in (args.references or "").split(",")
+                    if r.strip()]
+            template = (Path(args.template).read_text(encoding="utf-8")
+                        if args.template else moamod.DEFAULT_TEMPLATE)
+            try:
+                store.add_moa(args.name, reference_models=refs,
+                              aggregator=args.aggregator, template=template,
+                              max_parallel=args.max_parallel)
+            except ValueError as e:
+                print(f"{RED}{e.args[0]}{RESET}")
+                return 1
+            print(f"{GREEN}Saved.{RESET} 'moa:{args.name}' joins the fleet "
+                  f"at the next seed: forge routing seed")
+            return 0
+
+        if args.action == "list":
+            configs = store.moa_configs()
+            if not configs:
+                print(f"{DIM}No mixtures. 'forge moa add --name default "
+                      f"--references a,b --aggregator m' defines one.{RESET}")
+                return 0
+            for c in configs:
+                refs = ", ".join(_json.loads(c["reference_models"]))
+                print(f"  {BOLD}moa:{c['name']}{RESET}\n"
+                      f"    {DIM}references {refs}\n"
+                      f"    aggregator {c['aggregator']} · "
+                      f"fan-out {c['max_parallel']}{RESET}")
+            return 0
+
+        if args.action == "remove":
+            try:
+                store.remove_moa(args.name)
+            except KeyError as e:
+                print(f"{RED}{e.args[0]}{RESET}")
+                return 1
+            print("Removed. The engine row is disabled at the next seed; "
+                  "its call log is kept.")
+            return 0
+
+        if args.action == "calls":
+            rows = store.moa_calls(
+                moa=f"moa:{args.name}" if args.name else None,
+                limit=args.limit)
+            if not rows:
+                print(f"{DIM}No mixture calls logged yet.{RESET}")
+                return 0
+            groups: dict[str, list] = {}
+            for r in rows:
+                groups.setdefault(r["group_id"], []).append(r)
+            for calls in groups.values():
+                calls = sorted(calls, key=lambda c: c["role"] == "aggregator")
+                cost = sum(c["cost"] or 0.0 for c in calls)
+                out = sum(c["tokens_out"] or 0 for c in calls)
+                head = calls[0]
+                print(f"\n{BOLD}{head['moa']}{RESET}  "
+                      f"{DIM}{head['created_at']} · {out:,} tokens out · "
+                      f"${cost:.4f} · by {head['requested_by'] or '?'}{RESET}")
+                for c in calls:
+                    mark = GREEN + "✓" if c["ok"] else RED + "✗"
+                    price = f" · ${c['cost']:.4f}" if c["cost"] else ""
+                    err = f" · {c['error']}" if c["error"] else ""
+                    print(f"  {mark}{RESET} {c['role']:<10} {c['model']:<28} "
+                          f"{DIM}{c['tokens_out'] or 0:>6} out · "
+                          f"{(c['latency_ms'] or 0):>7.0f}ms{price}{err}"
+                          f"{RESET}")
+            return 0
+        return 1
+    finally:
+        store.close()
+
+
 def cmd_peers(args: argparse.Namespace) -> int:
     """Cross-agent message threads, read-only."""
     from forge.peers import PeerStore
@@ -730,6 +810,23 @@ def main(argv: list[str] | None = None) -> int:
     jb.add_argument("--id", default="", help="job id")
     jb.add_argument("--db", default="", help="alternate state database path")
 
+    mo = sub.add_parser("moa", help="Mixture-of-Agents virtual engines.")
+    mo.add_argument("action", choices=["add", "list", "remove", "calls"])
+    mo.add_argument("--name", default="", help="mixture name (engine is "
+                                               "moa:<name>)")
+    mo.add_argument("--references", default="",
+                    help="comma-separated reference models")
+    mo.add_argument("--aggregator", default="",
+                    help="the model that synthesises the answer")
+    mo.add_argument("--template", default="",
+                    help="file with a custom aggregation template "
+                         "(must contain {candidates})")
+    mo.add_argument("--max-parallel", type=int, default=3,
+                    help="reference fan-out bound")
+    mo.add_argument("--limit", type=int, default=60,
+                    help="rows for the calls listing")
+    mo.add_argument("--db", default="", help="alternate routing database path")
+
     pe = sub.add_parser("peers", help="Cross-agent message threads, "
                                       "read-only.")
     pe.add_argument("agent", nargs="?", default="",
@@ -757,6 +854,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(cmd_routing(args))
     if args.command == "jobs":
         return asyncio.run(cmd_jobs(args))
+    if args.command == "moa":
+        return cmd_moa(args)
     if args.command == "peers":
         return cmd_peers(args)
     if args.command == "approvals":

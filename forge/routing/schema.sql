@@ -366,6 +366,55 @@ INSERT OR IGNORE INTO allowed_licenses (license, note) VALUES
     ('cc-by-4.0',    'attribution');
 
 -- ===========================================================================
+-- Mixture-of-Agents virtual engines: a facade in the fleet.
+-- ===========================================================================
+
+-- One row per mixture. The engine the rest of Forge sees is 'moa:' || name,
+-- registered by seed.sync with adapter 'moa' like any other engine - the
+-- orchestrator never learns there is a committee behind it. Single
+-- proposer->aggregator layer only: a member that is itself a mixture is
+-- refused at insert time by the store.
+CREATE TABLE IF NOT EXISTS moa_configs (
+    name             TEXT PRIMARY KEY,      -- engine id is 'moa:' || name
+    reference_models TEXT NOT NULL,         -- JSON list of member model ids
+    aggregator       TEXT NOT NULL,         -- the model that synthesises
+    template         TEXT NOT NULL,         -- must contain {candidates}
+    max_parallel     INTEGER NOT NULL DEFAULT 3 CHECK (max_parallel >= 1),
+    created_at       TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Every model call a mixture makes, append-only. group_id ties one
+-- invocation's rows together (N references + 1 aggregator), which is what
+-- makes the mixture's true cost comparable against a single-model run.
+CREATE TABLE IF NOT EXISTS moa_calls (
+    call_id      TEXT PRIMARY KEY,
+    group_id     TEXT NOT NULL,
+    moa          TEXT NOT NULL,             -- 'moa:<name>'
+    role         TEXT NOT NULL CHECK (role IN ('reference', 'aggregator')),
+    model        TEXT NOT NULL,
+    ok           INTEGER NOT NULL CHECK (ok IN (0, 1)),
+    tokens_in    INTEGER,
+    tokens_out   INTEGER,
+    cost         REAL,                      -- USD where the transport says
+    latency_ms   REAL,
+    error        TEXT NOT NULL DEFAULT '',
+    requested_by TEXT NOT NULL DEFAULT '',  -- chat id / run id
+    created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_moa_calls_group ON moa_calls (group_id);
+CREATE INDEX IF NOT EXISTS idx_moa_calls_moa ON moa_calls (moa, created_at);
+
+CREATE TRIGGER IF NOT EXISTS moa_calls_no_update
+BEFORE UPDATE ON moa_calls
+BEGIN SELECT RAISE(ABORT, 'moa_calls is append-only'); END;
+
+CREATE TRIGGER IF NOT EXISTS moa_calls_no_delete
+BEFORE DELETE ON moa_calls
+BEGIN SELECT RAISE(ABORT, 'moa_calls is append-only'); END;
+
+-- ===========================================================================
 -- Operator overrides: metadata patching that is applied LAST.
 -- ===========================================================================
 

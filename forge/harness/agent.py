@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Awaitable, Callable
 
-from forge import spill
+from forge import moa, spill
 from forge.llm import Engine
 from forge.tools.base import Tool, ToolContext, ToolResult, parse_args
 
@@ -181,6 +182,23 @@ async def run_agent(
     on_event: Callable[[str, dict], Awaitable[None]] | None = None,
     control: AgentControl | None = None,
 ) -> AgentResult:
+    chat_call = engine.chat
+    if moa.is_moa(model):
+        # The mixture is a facade for plain completions. A tool turn bypasses
+        # it - a committee cannot share one tool loop - and goes to the
+        # aggregator model alone, exactly as configured.
+        config = moa.config_for(model)
+        if tools:
+            model = config["aggregator"]
+            if moa.hosted(model) or moa.is_moa(model):
+                raise RuntimeError(
+                    f"'{moa.PREFIX}{config['name']}' cannot take tool-calling "
+                    f"steps here: its aggregator '{model}' is not a local "
+                    f"model. Pin a local model on this step, or drop its "
+                    f"tools.")
+        else:
+            chat_call = partial(moa.chat, engine, requested_by=ctx.run_id)
+
     by_name = {t.spec.name: t for t in tools}
     if tools:
         # Callable but not advertised: the spillover stub teaches its use at
@@ -212,7 +230,7 @@ async def run_agent(
         if forced and tools:
             messages.append({"role": "user", "content": NO_TOOLS_LEFT})
 
-        completion = await engine.chat(
+        completion = await chat_call(
             model, messages,
             num_ctx=context_window,
             num_predict=max_output_tokens,

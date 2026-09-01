@@ -13,8 +13,9 @@ Run it directly:  python -m forge.routing.seed
 from __future__ import annotations
 
 import asyncio
+import json
 
-from forge import claude_code, kimi as kimimod
+from forge import claude_code, kimi as kimimod, moa
 from forge.llm import Engine
 from forge.routing.store import DB_PATH, RoutingStore
 
@@ -101,6 +102,52 @@ async def sync(store: RoutingStore, engine: Engine | None = None) -> dict:
                 registered.append(entry["name"])
             else:
                 disabled.append(entry["name"])
+
+    # ---- MoA virtual engines ---------------------------------------------
+    # The default mixture, wired once: local models propose, a mid-tier
+    # hosted model aggregates. Only when nothing is configured yet and the
+    # machine can actually run it - never recreated after a remove.
+    if not store.moa_configs():
+        aggregator = ""
+        if claude_code.available():
+            aggregator = "claude:sonnet"
+        elif kimimod.available():
+            entries = kimimod.catalogue()
+            aggregator = entries[0]["name"] if entries else ""
+        if aggregator and len(installed) >= 2:
+            store.add_moa("default", reference_models=installed[:3],
+                          aggregator=aggregator,
+                          template=moa.DEFAULT_TEMPLATE)
+
+    # One engine row per mixture, adapter 'moa': the fleet sees a virtual
+    # model and the orchestrator never learns there is a committee behind
+    # it. Usable = at least one reference and the aggregator are enabled.
+    by_id = {r.engine_id: r for r in store.engines()}
+    config_ids = set()
+    for config in store.moa_configs():
+        engine_id = f"moa:{config['name']}"
+        config_ids.add(engine_id)
+        refs = json.loads(config["reference_models"])
+        members = [*refs, config["aggregator"]]
+        contexts = [by_id[m].context_window for m in members if m in by_id]
+        usable = (config["aggregator"] in by_id
+                  and by_id[config["aggregator"]].status == "enabled"
+                  and any(m in by_id and by_id[m].status == "enabled"
+                          for m in refs))
+        store.upsert_engine(
+            engine_id, adapter="moa", label=f"MoA {config['name']}",
+            context_window=min(contexts) if contexts else 8192,
+            status="enabled" if usable else "disabled")
+        if usable:
+            present.add(engine_id)
+            registered.append(engine_id)
+        else:
+            disabled.append(engine_id)
+    # A mixture whose config was removed keeps its history but stops routing.
+    for row in store.engines(status="enabled"):
+        if row.adapter == "moa" and row.engine_id not in config_ids:
+            store.set_status(row.engine_id, "disabled")
+            disabled.append(row.engine_id)
 
     # ---- anything registered earlier that is now unreachable -------------
     for row in store.engines(status="enabled"):

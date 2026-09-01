@@ -11,7 +11,9 @@ neither touches code.
 """
 from __future__ import annotations
 
+import json
 import logging
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -203,6 +205,84 @@ class RoutingStore:
         return {r["engine_id"]:
                 {k: r[k] for k in OVERRIDABLE if r[k] is not None}
                 for r in self._db.execute("SELECT * FROM model_overrides")}
+
+    # ------------------------------------------------------------------ MoA --
+    def add_moa(self, name: str, *, reference_models: list[str],
+                aggregator: str, template: str, max_parallel: int = 3) -> None:
+        """Create or update one mixture config. The engine row the fleet
+        sees ('moa:' || name) is registered by seed.sync like any other."""
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name or ""):
+            raise ValueError("A mixture name is lowercase letters, digits, "
+                             "- and _.")
+        refs = [str(r).strip() for r in reference_models if str(r).strip()]
+        if not refs:
+            raise ValueError("A mixture needs at least one reference model.")
+        if len(set(refs)) != len(refs):
+            raise ValueError("Reference models must be distinct.")
+        aggregator = str(aggregator).strip()
+        if not aggregator:
+            raise ValueError("A mixture needs an aggregator model.")
+        nested = [m for m in [*refs, aggregator] if m.startswith("moa:")]
+        if nested:
+            raise ValueError(f"Single layer only: {', '.join(nested)} is "
+                             f"itself a mixture and cannot be a member.")
+        if "{candidates}" not in (template or ""):
+            raise ValueError("The aggregation template must contain "
+                             "{candidates}, where the candidate responses "
+                             "are inserted.")
+        if int(max_parallel) < 1:
+            raise ValueError("max_parallel must be at least 1.")
+        self._db.execute(
+            "INSERT INTO moa_configs (name, reference_models, aggregator, "
+            "template, max_parallel) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (name) DO UPDATE SET "
+            "reference_models = excluded.reference_models, "
+            "aggregator = excluded.aggregator, template = excluded.template, "
+            "max_parallel = excluded.max_parallel, "
+            "updated_at = CURRENT_TIMESTAMP",
+            (name, json.dumps(refs), aggregator, template, int(max_parallel)))
+        self._db.commit()
+
+    def moa_configs(self) -> list[dict]:
+        return [dict(r) for r in self._db.execute(
+            "SELECT * FROM moa_configs ORDER BY name")]
+
+    def moa_config(self, name: str) -> dict | None:
+        r = self._db.execute("SELECT * FROM moa_configs WHERE name = ?",
+                             (name,)).fetchone()
+        return dict(r) if r else None
+
+    def remove_moa(self, name: str) -> None:
+        cur = self._db.execute("DELETE FROM moa_configs WHERE name = ?",
+                               (name,))
+        if cur.rowcount == 0:
+            raise KeyError(f"No mixture '{name}'.")
+        self._db.commit()
+
+    def log_moa_call(self, *, group_id: str, moa: str, role: str, model: str,
+                     ok: bool, tokens_in: int | None = None,
+                     tokens_out: int | None = None, cost: float | None = None,
+                     latency_ms: float | None = None, error: str = "",
+                     requested_by: str = "") -> str:
+        call_id = _new_id()
+        self._db.execute(
+            "INSERT INTO moa_calls (call_id, group_id, moa, role, model, ok, "
+            "tokens_in, tokens_out, cost, latency_ms, error, requested_by) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (call_id, group_id, moa, role, model, int(ok), tokens_in,
+             tokens_out, cost, latency_ms, error[:500], requested_by))
+        self._db.commit()
+        return call_id
+
+    def moa_calls(self, moa: str | None = None, limit: int = 60) -> list[dict]:
+        sql = "SELECT * FROM moa_calls"
+        args: list = []
+        if moa:
+            sql += " WHERE moa = ?"
+            args.append(moa)
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        args.append(limit)
+        return [dict(r) for r in self._db.execute(sql, args)]
 
     def _log_override(self, engine_id: str, patch: dict[str, Any]) -> None:
         """Say, once per store instance, that a patch is in effect - loud

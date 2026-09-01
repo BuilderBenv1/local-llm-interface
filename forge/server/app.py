@@ -23,6 +23,7 @@ from forge import kimi as kimimod
 from forge import discover, hub, profile as profiles, pull
 from forge import jobs as jobsmod
 from forge import library
+from forge import moa as moamod
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
 from forge.llm import Engine
@@ -164,8 +165,23 @@ def create_app() -> FastAPI:
                   "models": claude_code.catalogue()}
         kimi = {"available": kimimod.available(),
                 "models": kimimod.catalogue() if kimimod.available() else []}
+        moa_models: list[dict] = []
+        try:
+            rstore = RoutingStore()
+            try:
+                moa_models = [
+                    {"name": f"moa:{c['name']}", "label": f"MoA {c['name']}",
+                     "engine": "moa", "aggregator": c["aggregator"],
+                     "references": json.loads(c["reference_models"])}
+                    for c in rstore.moa_configs()]
+            finally:
+                rstore.close()
+        except Exception:                                       # noqa: BLE001
+            pass
+        moa_info = {"available": bool(moa_models), "models": moa_models}
         if not await engine.available():
-            return {"ready": False, "claude": claude, "kimi": kimi, "models": [],
+            return {"ready": False, "claude": claude, "kimi": kimi,
+                    "moa": moa_info, "models": [],
                     "message": "Ollama is not running. Start it and refresh."}
         models = await engine.installed_models()
         detail = []
@@ -177,6 +193,7 @@ def create_app() -> FastAPI:
             except Exception:
                 detail.append({"name": m, "context": 0, "capabilities": []})
         return {"ready": True, "models": detail, "claude": claude, "kimi": kimi,
+                "moa": moa_info,
                 "agents": [{"name": n, "description": a.description,
                             "tools": a.default_tools}
                            for n, a in library.load_agents()[0].items()],
@@ -554,7 +571,15 @@ def create_app() -> FastAPI:
             raise HTTPException(400, "Say something first.")
 
         model = payload.get("model") or c.model
-        if claude_code.is_claude(model) or kimimod.is_kimi(model):
+        if moamod.is_moa(model):
+            try:
+                moamod.config_for(model)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            if not await engine.available():
+                raise HTTPException(503, "Ollama is not running - the "
+                                         "mixture's reference models need it.")
+        elif claude_code.is_claude(model) or kimimod.is_kimi(model):
             # Ollama is irrelevant to this turn, so its being down must not
             # block it - the point of several engines is that one can be out.
             if claude_code.is_claude(model) and not claude_code.available():
