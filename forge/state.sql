@@ -62,3 +62,48 @@ CREATE INDEX IF NOT EXISTS idx_stored_results_run
 
 INSERT OR IGNORE INTO state_config (name, value, description) VALUES
     ('spill_threshold', 20000, 'Characters above which a tool result is stored whole and replaced in context by a stub with head/tail excerpts. Tune to the model context window; values under 2000 are treated as 2000.');
+
+-- ---------------------------------------------------------------------------
+-- Scheduled jobs: a workflow run on a clock, with what it needs to LEARN
+-- between runs. Timestamps for the schedule itself are REAL epoch seconds
+-- (the runtime's convention for instants it computes with - see
+-- RunState.started_at); the audit columns stay database time like every
+-- other table. Exactly one of every_seconds / at_time is the schedule.
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+    job_id        TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    workflow_id   TEXT NOT NULL,             -- yaml stem in ./workflows
+    inputs        TEXT NOT NULL DEFAULT '{}',-- JSON: fixed run inputs
+    model         TEXT NOT NULL DEFAULT '',  -- '' default pick, 'auto' routed
+    every_seconds INTEGER CHECK (every_seconds IS NULL OR every_seconds >= 30),
+    at_time       TEXT,                      -- 'HH:MM', daily, local time
+    continuity    INTEGER NOT NULL DEFAULT 0 CHECK (continuity IN (0, 1)),
+    monitor       INTEGER NOT NULL DEFAULT 0 CHECK (monitor IN (0, 1)),
+    memory        TEXT NOT NULL DEFAULT '{}',-- JSON object, agent-updatable
+    notepad       TEXT NOT NULL DEFAULT '',  -- freeform, append-only
+    last_hash     TEXT NOT NULL DEFAULT '',  -- monitor: hash last REPORTED
+    enabled       INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    last_run_at   REAL,
+    next_run_at   REAL,
+    created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK ((every_seconds IS NULL) <> (at_time IS NULL))
+);
+
+-- One row per attempt, including runs skipped as no-change and runs that
+-- failed before the harness even started (error says why).
+CREATE TABLE IF NOT EXISTS job_runs (
+    job_run_id    TEXT PRIMARY KEY,
+    job_id        TEXT NOT NULL REFERENCES scheduled_jobs (job_id),
+    run_id        TEXT NOT NULL DEFAULT '',  -- harness run directory, if any
+    status        TEXT NOT NULL DEFAULT 'running'
+                  CHECK (status IN ('running', 'done', 'failed', 'stopped',
+                                    'no_change')),
+    final_output  TEXT NOT NULL DEFAULT '',  -- what continuity injects next
+    observed_hash TEXT NOT NULL DEFAULT '',
+    error         TEXT NOT NULL DEFAULT '',
+    started_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    ended_at      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_runs_job ON job_runs (job_id, started_at);

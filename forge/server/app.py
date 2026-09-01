@@ -21,6 +21,7 @@ from forge import claude_code
 from forge.approvals import ApprovalStore
 from forge import kimi as kimimod
 from forge import discover, hub, profile as profiles, pull
+from forge import jobs as jobsmod
 from forge import library
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
@@ -74,6 +75,33 @@ def create_app() -> FastAPI:
     @app.on_event("startup")
     async def _startup() -> None:
         app.state.sweeper = asyncio.create_task(_sweep())
+        app.state.job_loop = asyncio.create_task(_job_loop())
+
+    async def _job_loop() -> None:
+        """Run scheduled jobs as they come due. 30-second resolution is
+        plenty for schedules measured in minutes; the claim happens BEFORE
+        the run, so a crash mid-run cannot make this loop spin."""
+        while True:
+            try:
+                store = jobsmod.JobStore()
+                try:
+                    for job in store.due():
+                        store.claim(job["job_id"])
+                        try:
+                            await jobsmod.execute(store, job, engine)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:              # noqa: BLE001
+                            run_row = store.start_run(job["job_id"], "")
+                            store.finish_run(run_row, status="failed",
+                                             error=str(e))
+                finally:
+                    store.close()
+            except asyncio.CancelledError:
+                raise
+            except Exception:                               # noqa: BLE001
+                pass                # a broken tick must not kill the loop
+            await asyncio.sleep(30)
 
     async def _sweep() -> None:
         """Scan Hugging Face a few times a day, in the background.
@@ -121,9 +149,10 @@ def create_app() -> FastAPI:
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
-        task = getattr(app.state, "sweeper", None)
-        if task:
-            task.cancel()
+        for name in ("sweeper", "job_loop"):
+            task = getattr(app.state, name, None)
+            if task:
+                task.cancel()
         for entry in live.values():
             entry.runner.stop()
         await engine.aclose()
@@ -740,6 +769,87 @@ def create_app() -> FastAPI:
     @app.get("/api/suggestion/{wid}")
     async def suggestion(wid: str) -> dict:
         return library.suggestion_for(wid) or {}
+
+    # --------------------------------------------------------------- jobs --
+    @app.get("/api/jobs")
+    async def jobs_list() -> list[dict]:
+        store = jobsmod.JobStore()
+        try:
+            out = []
+            for job in store.jobs():
+                recent = store.runs(job["job_id"], limit=1)
+                job["last_status"] = recent[0]["status"] if recent else ""
+                out.append(job)
+            return out
+        finally:
+            store.close()
+
+    @app.post("/api/jobs")
+    async def jobs_create(payload: dict) -> dict:
+        store = jobsmod.JobStore()
+        try:
+            every = payload.get("every")
+            job_id = store.add(
+                name=str(payload.get("name") or "job"),
+                workflow_id=str(payload.get("workflow") or ""),
+                inputs=payload.get("inputs") or {},
+                model=str(payload.get("model") or ""),
+                every_seconds=(jobsmod.parse_every(str(every)) if every
+                               else None),
+                at_time=str(payload["at"]) if payload.get("at") else None,
+                continuity=bool(payload.get("continuity")),
+                monitor=bool(payload.get("monitor")))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        finally:
+            store.close()
+        return {"ok": True, "job_id": job_id}
+
+    @app.get("/api/jobs/{job_id}")
+    async def jobs_detail(job_id: str) -> dict:
+        store = jobsmod.JobStore()
+        try:
+            job = store.get(job_id)
+            if job is None:
+                raise HTTPException(404, "No such job.")
+            job["runs"] = store.runs(job_id)
+            return job
+        finally:
+            store.close()
+
+    @app.post("/api/jobs/{job_id}/run")
+    async def jobs_run_now(job_id: str) -> dict:
+        store = jobsmod.JobStore()
+        job = store.get(job_id)
+        if job is None:
+            store.close()
+            raise HTTPException(404, "No such job.")
+        result = await jobsmod.execute(store, job, engine)
+        store.close()
+        return result
+
+    @app.patch("/api/jobs/{job_id}")
+    async def jobs_patch(job_id: str, payload: dict) -> dict:
+        store = jobsmod.JobStore()
+        try:
+            if "enabled" in payload:
+                store.set_enabled(job_id, bool(payload["enabled"]))
+            return {"ok": True}
+        except KeyError:
+            raise HTTPException(404, "No such job.")
+        finally:
+            store.close()
+
+    @app.delete("/api/jobs/{job_id}")
+    async def jobs_delete(job_id: str) -> dict:
+        store = jobsmod.JobStore()
+        try:
+            store.remove(job_id)
+            return {"ok": True}
+        except KeyError:
+            raise HTTPException(404, "No such job.")
+        finally:
+            store.close()
 
     # ----------------------------------------------------------- approvals --
     @app.get("/api/approvals")

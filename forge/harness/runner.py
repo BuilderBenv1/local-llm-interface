@@ -8,6 +8,7 @@ named cases).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -45,6 +46,7 @@ class RunState:
     inputs: dict[str, Any] = field(default_factory=dict)
     nodes: dict[str, dict[str, str]] = field(default_factory=dict)
     resumed: int = 0
+    no_change: bool = False          # monitor mode skipped the agent steps
 
 
 class EventLog:
@@ -109,6 +111,8 @@ class Runner:
         inputs: dict[str, Any] | None = None,
         workflow_id: str = "",
         router: Router | None = None,
+        monitor: bool = False,
+        monitor_hash: str = "",
     ):
         self.wf = workflow
         self.engine = engine
@@ -123,6 +127,13 @@ class Runner:
         self.router = router
         self._decisions: dict[str, Decision] = {}     # node id -> logged decision
         self._signals: dict[str, dict] = {}           # node id -> outcome detail
+        # Monitor mode (scheduled jobs): hash what the tool nodes observed
+        # and skip the agent steps when nothing changed since the last
+        # reported run. observed_hash is what THIS run saw; the caller
+        # persists it only when the run reports.
+        self.monitor = monitor
+        self.monitor_hash = monitor_hash
+        self.observed_hash = ""
         self.state = RunState(id=run_dir.name, workflow=workflow.name,
                               workflow_id=workflow_id, model=default_model,
                               context_window=context_window,
@@ -287,6 +298,8 @@ class Runner:
                 node = self._next()
                 if node is None:
                     break
+                if await self._monitor_gate(node):
+                    break
                 await self._run_node(node)
         except Exception as e:                                  # noqa: BLE001
             self.state.status = "failed"
@@ -305,6 +318,41 @@ class Runner:
         })
         self._save_state()
         return self.state
+
+    async def _monitor_gate(self, node: Node) -> bool:
+        """Monitor mode: at the first agent step, hash what the tool nodes
+        observed this run. Unchanged against the last reported run means the
+        model has nothing new to look at - every remaining step is skipped,
+        no LLM call happens, and the run ends as a logged no-change.
+
+        A run with nothing observed yet (no finished tool nodes) never
+        gates: there is no input to compare, so the agent must run.
+        """
+        if not self.monitor or node.kind != "agent" or self.observed_hash:
+            return False
+        self.observed_hash = self._hash_observed()
+        if not self.observed_hash or self.observed_hash != self.monitor_hash:
+            return False
+        self.state.no_change = True
+        for n in self.wf.nodes:
+            if n.status == "pending":
+                n.status, n.error = "skipped", "no change observed"
+                await self.log.emit("node.end", {"id": n.id,
+                                                 "status": "skipped",
+                                                 "error": n.error})
+        await self.log.emit("run.no_change", {"hash": self.observed_hash})
+        return True
+
+    def _hash_observed(self) -> str:
+        """A stable hash over everything the tool nodes published."""
+        observed = {n.id: self.state.channels.get(n.id, {})
+                    for n in self.wf.nodes
+                    if n.kind == "tool" and n.status == "done"}
+        observed = {k: v for k, v in observed.items() if v}
+        if not observed:
+            return ""
+        payload = json.dumps(observed, sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     async def _run_node(self, node: Node) -> None:
         node.status = "running"
