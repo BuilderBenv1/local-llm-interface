@@ -21,11 +21,35 @@ DEFAULTS: dict[str, Any] = {
     "ledger": {
         "enabled": True,
     },
+    # The no-model route: cache, then code, then a classifier, before any
+    # engine is chosen. The stage is on, but every route in it is opt-in, so
+    # with these defaults nothing is answered without a model.
+    "preroute": {
+        "enabled": True,
+        "cache": {
+            # task_type -> seconds an accepted answer may be reused. Empty
+            # means no caching. Chat turns are task_type "unknown".
+            "task_types": {},
+            # A request whose last message matches this is never cached or
+            # served from cache: its right answer changes with the clock.
+            "time_sensitive": (r"\b(today|tonight|tomorrow|yesterday|now|"
+                               r"current(ly)?|latest|recent(ly)?|this (week|month|year)|"
+                               r"news|weather|price|stock)\b"),
+        },
+        "code": {
+            "handlers": [],          # names from forge/preroute/code.py to enable
+        },
+        "classifier": {
+            "backend": "none",       # none | stub | anything registered later
+            "min_confidence": 0.9,
+        },
+    },
 }
 
 # Environment variable -> dotted key. "0", "false", "off" and "no" read as off.
 ENV = {
     "FORGE_LEDGER": "ledger.enabled",
+    "FORGE_PREROUTE": "preroute.enabled",
 }
 
 
@@ -40,19 +64,35 @@ def _flag(raw: str) -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no", "")
 
 
+_cache: dict[Path, tuple[float, dict]] = {}
+
+
+def _file(p: Path) -> dict:
+    """The file's contents, re-read only when it changes - config is
+    consulted on the call path, and a stat is cheap where a parse is not."""
+    try:
+        mtime = p.stat().st_mtime
+    except OSError:
+        return {}
+    hit = _cache.get(p)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data = data if isinstance(data, dict) else {}
+    except Exception:                                           # noqa: BLE001
+        data = {}
+    _cache[p] = (mtime, data)
+    return data
+
+
 def load(path: Path | None = None) -> dict:
     """Defaults, overlaid with the file, overlaid with the environment.
 
     A broken file is ignored rather than fatal: a typo in a settings file
     should not stop every model call, and the defaults are always safe.
     """
-    cfg = DEFAULTS
-    p = path or CONFIG_FILE
-    try:
-        if p.exists():
-            cfg = _merge(cfg, json.loads(p.read_text(encoding="utf-8")))
-    except Exception:                                           # noqa: BLE001
-        pass
+    cfg = _merge(DEFAULTS, _file(path or CONFIG_FILE))
     for var, dotted in ENV.items():
         if var in os.environ:
             head, _, tail = dotted.partition(".")

@@ -39,7 +39,8 @@ ROUTE_KINDS = ("model", "cache", "code", "classifier")
 COLUMNS = ("id", "created_at", "session_id", "parent_id", "task_type",
            "route_kind", "engine", "model", "tier", "prompt_version",
            "context_strategy", "input_tokens", "output_tokens", "cost_usd",
-           "ttft_ms", "total_ms", "outcome", "done_reason", "error")
+           "ttft_ms", "total_ms", "outcome", "done_reason", "error",
+           "source_id")
 
 
 def new_id() -> str:
@@ -174,13 +175,22 @@ class Call:
 
 
 def record_avoided(route_kind: str, *, ms: float, done_reason: str,
-                   model: str | None = None) -> str:
+                   model: str | None = None, source_id: str | None = None) -> str:
     """An avoided call: answered from cache, code or a classifier. Cost is a
     real zero here, not an unknown - nothing was billed."""
-    c = Call(engine=None, model=model, route_kind=route_kind)
+    if route_kind not in ROUTE_KINDS or route_kind == "model":
+        raise ValueError(f"'{route_kind}' is not an avoided route.")
+    c = Call(engine=None, model=model, route_kind=route_kind, source_id=source_id)
     c.started = time.perf_counter() - ms / 1000
+    c.first = time.perf_counter()
     return c.close(input_tokens=0, output_tokens=0, cost_usd=0.0,
                    done_reason=done_reason)
+
+
+def cache_put(row: dict) -> None:
+    """Queue a response_cache entry. Written by the same thread, after the
+    execution it points at, so the two can never disagree about order."""
+    _writer().put(("cache", row))
 
 
 def mark(ids: list[str] | str, outcome: str) -> None:
@@ -272,6 +282,16 @@ class Writer:
                             f"UPDATE executions SET outcome = ?, outcome_at = ? "
                             f"WHERE outcome = 'unknown' AND id IN ({marks})",
                             (outcome, at, *ids))
+                    elif kind == "cache":
+                        row = item[1]
+                        cols = ("key", "prompt_version", "task_type", "response",
+                                "execution_id", "created_at", "expires_at")
+                        conn.execute(
+                            f"INSERT OR REPLACE INTO response_cache ({', '.join(cols)}) "
+                            f"VALUES ({', '.join('?' for _ in cols)})",
+                            tuple(row.get(c) for c in cols))
+                        conn.execute("DELETE FROM response_cache WHERE expires_at < ?",
+                                     (row["created_at"],))
                     elif kind == "flush":
                         waiters.append(item[1])
         except Exception as e:                                  # noqa: BLE001

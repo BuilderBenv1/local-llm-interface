@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from forge import ledger, preroute
 from forge.llm import Engine
 from forge.tools.base import Tool, ToolContext, ToolResult, parse_args
 
@@ -158,6 +159,7 @@ async def run_agent(
     max_output_tokens: int = 2048,
     context_window: int = 16384,
     temperature: float = 0.3,
+    choices: list[str] | None = None,
     on_text: Callable[[str], None] | None = None,
     on_event: Callable[[str, dict], Awaitable[None]] | None = None,
 ) -> AgentResult:
@@ -167,6 +169,19 @@ async def run_agent(
         {"role": "user", "content": task},
     ]
     result = AgentResult()
+
+    # Before any model: cache, code, or a classifier for a closed question.
+    request = preroute.Request(messages=list(messages), tools=bool(tools),
+                               choices=list(choices or []))
+    avoided = preroute.decide(request)
+    if avoided is not None:
+        if on_event:
+            await on_event("node.avoided", {"route": avoided.route_kind,
+                                            "by": avoided.label})
+        if on_text:
+            on_text(avoided.text)
+        result.text = avoided.text
+        return result
     last_signature: str | None = None
     repeats = 0
     nudges = 0
@@ -209,6 +224,10 @@ async def run_agent(
                 continue
             result.text = strip_tool_calls(reply) or reply
             result.hit_limit = forced and bool(tools)
+            if not result.tool_calls and not result.truncated:
+                task_scope = ledger.current().task
+                preroute.remember(request, result.text,
+                                  task_scope.root_id if task_scope else None)
             return result
 
         name, args = call

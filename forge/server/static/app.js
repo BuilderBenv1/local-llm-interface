@@ -580,6 +580,7 @@ async function openChat(id) {
   (c.messages || []).forEach((m) => {
     const tag = m.engine === 'claude' ? `claude:${m.model || ''}`
       : m.engine === 'kimi' ? `kimi:${m.model || ''}`
+      : AVOIDED.includes(m.engine) ? `${m.engine}:${m.model || ''}`
       : (m.model || 'local');
     const t = turn(m.role === 'user' ? 'you' : 'me', m.role === 'user' ? '' : tag);
     t.say.textContent = m.content;
@@ -591,15 +592,23 @@ async function openChat(id) {
   await loadChats();
 }
 
+// Turns answered without any model: from cache, by code, or a classifier.
+const AVOIDED = ['cache', 'code', 'classifier'];
+const avoidedName = (model) => {
+  const [kind, label] = String(model || '').split(':');
+  if (!AVOIDED.includes(kind)) return '';
+  return kind === 'cache' ? 'cache · no model' : `${kind} · ${label} · no model`;
+};
+
 function turn(who, model) {
   const el = document.createElement('div');
   el.className = `turn ${who}`;
   // Which engine answered is stated on every turn. In a tool whose whole
   // purpose is comparing local against Claude - and keeping some work away
   // from Claude entirely - that is not decoration.
-  const name = isClaude(model) ? model.slice(7)
+  const name = avoidedName(model) || (isClaude(model) ? model.slice(7)
     : isKimi(model) ? model.slice(5).split('/').pop()
-    : 'local';
+    : 'local');
   const badge = who === 'me' && model
     ? `<span class="eng ${isRemote(model) ? 'off' : 'on'}">${esc(name)}</span>`
     : '';
@@ -608,7 +617,7 @@ function turn(who, model) {
     <div class="calls"></div><div class="say"></div>`;
   $('thread').appendChild(el);
   return { el, say: el.querySelector('.say'), calls: el.querySelector('.calls'),
-           cost: el.querySelector('.cost') };
+           cost: el.querySelector('.cost'), badge: el.querySelector('.eng') };
 }
 
 function call(t, tool, ok, error) {
@@ -689,6 +698,9 @@ async function send(regenerate = false) {
 
         if (kind === 'text') { me.say.textContent += d.t; scroll(); }
         else if (kind === 'text.reset') me.say.textContent = '';
+        else if (kind === 'engine' && AVOIDED.includes(d.engine) && me.badge) {
+          me.badge.textContent = avoidedName(`${d.engine}:${d.model}`);
+        }
         else if (kind === 'engine' && d.streams === false) {
           me.cost.textContent = 'working — this engine answers in one go';
         }

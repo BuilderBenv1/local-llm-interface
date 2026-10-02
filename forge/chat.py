@@ -22,7 +22,7 @@ from forge.harness.agent import (NO_TOOLS_LEFT, STUCK, clean_reply,
                                  extract_tool_call, strip_tool_calls,
                                  _build_system)
 from forge import claude_code
-from forge import ledger
+from forge import ledger, preroute
 from forge import kimi as kimimod
 from forge.llm import Engine, estimate_tokens
 from forge.tools.base import Tool, ToolContext, ToolResult
@@ -51,7 +51,7 @@ class Message:
     content: str
     at: float = field(default_factory=time.time)
     tools: list[dict] = field(default_factory=list)
-    engine: str = "local"          # local | claude - never inferred, recorded
+    engine: str = "local"          # local | claude | kimi | cache | code | classifier
     model: str = ""
     cost: float = 0.0
     executions: list[str] = field(default_factory=list)   # ledger rows behind it
@@ -274,6 +274,21 @@ async def _answer(
 
     by_name = {t.spec.name: t for t in tools}
     messages = _build_messages(chat, tools)
+
+    # Before any model: is this a request that needs one at all?
+    request = preroute.Request(messages=list(messages), tools=bool(tools))
+    avoided = preroute.decide(request)
+    if avoided is not None:
+        if on_event:
+            await on_event("engine", {"engine": avoided.route_kind,
+                                      "model": avoided.label})
+        if on_text:
+            on_text(avoided.text)
+        message = Message("assistant", avoided.text, engine=avoided.route_kind,
+                          model=avoided.label)
+        chat.messages.append(message)
+        save(chat)
+        return message
     used_tools: list[dict] = []
     fail_streak: dict[str, int] = {}
     reply = ""
@@ -327,6 +342,9 @@ async def _answer(
             fail_streak[name] = 0
         messages.append({"role": "user", "content": "\n".join(parts)})
 
+    if not used_tools:
+        task = ledger.current().task
+        preroute.remember(request, reply, task.root_id if task else None)
     message = Message("assistant", reply, tools=used_tools)
     chat.messages.append(message)
     save(chat)

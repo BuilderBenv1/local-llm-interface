@@ -422,6 +422,7 @@ class Runner:
             max_output_tokens=node.max_output_tokens,
             context_window=self.context_window,
             temperature=definition.temperature,
+            choices=node.choices,
             on_text=on_text, on_event=on_event,
         )
         self.state.tokens_in += result.prompt_tokens

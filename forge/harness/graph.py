@@ -36,6 +36,8 @@ class Node:
     max_output_tokens: int = 2048
     complexity: Any = ""                  # routing hint: low|medium|high or 0..1;
                                           # overrides the agent's declared effort
+    choices: list[str] = field(default_factory=list)   # a closed question's options;
+                                          # makes the step classifier-eligible
     # tool nodes
     tool: str = ""
     args: dict[str, Any] = field(default_factory=dict)
