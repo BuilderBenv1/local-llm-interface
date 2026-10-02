@@ -21,7 +21,7 @@ from forge import claude_code
 from forge import kimi as kimimod
 from forge import discover, hub, profile as profiles, pull
 from forge import ledger, library
-from forge.ledger import db as ledger_db
+from forge.ledger import db as ledger_db, reports
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
 from forge.llm import Engine
@@ -743,24 +743,52 @@ def create_app() -> FastAPI:
     async def ledger_health() -> dict:
         return ledger.health()
 
-    @app.get("/api/ledger/executions")
-    async def ledger_executions(session: str = "", limit: int = 100) -> list[dict]:
-        """The raw ledger, newest first. Flushes first so what you just did is
-        in it - this is an inspection endpoint, never on a model call."""
-        def read() -> list[dict]:
+    async def _ledger_read(fn):
+        """Run a read against the ledger off the event loop. Flushes first so
+        what was just done is in it - these are report endpoints, never on a
+        model call's path."""
+        def go():
             ledger.flush()
             db = ledger_db.connect(ledger.health()["path"])
             try:
                 ledger_db.migrate(db)
-                sql, args = "SELECT * FROM executions", ()
-                if session:
-                    sql, args = sql + " WHERE session_id = ?", (session,)
-                rows = db.execute(sql + " ORDER BY created_at DESC LIMIT ?",
-                                  (*args, max(1, min(limit, 1000)))).fetchall()
-                return [dict(r) for r in rows]
+                return fn(db)
             finally:
                 db.close()
-        return await asyncio.to_thread(read)
+        try:
+            return await asyncio.to_thread(go)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/ledger/executions")
+    async def ledger_executions(session: str = "", limit: int = 100) -> list[dict]:
+        """The raw ledger, newest first."""
+        def read(db):
+            sql, args = "SELECT * FROM executions", ()
+            if session:
+                sql, args = sql + " WHERE session_id = ?", (session,)
+            rows = db.execute(sql + " ORDER BY created_at DESC LIMIT ?",
+                              (*args, max(1, min(limit, 1000)))).fetchall()
+            return [dict(r) for r in rows]
+        return await _ledger_read(read)
+
+    @app.get("/api/ledger/tasks")
+    async def ledger_tasks(start: str = "", end: str = "", task_type: str = "",
+                           route: str = "", session: str = "",
+                           limit: int = 200) -> list[dict]:
+        """Cost per task: one row per root execution and its descendants."""
+        return await _ledger_read(lambda db: reports.tasks(
+            db, start or None, end or None, task_type=task_type or None,
+            route=route or None, session_id=session or None,
+            limit=max(1, min(limit, 5000))))
+
+    @app.get("/api/ledger/summary")
+    async def ledger_summary(start: str = "", end: str = "", by: str = "task_type",
+                             task_type: str = "") -> dict:
+        """Median and p90 cost per task, acceptance and escalation rates,
+        grouped by task type or by route over a date range (default 30 days)."""
+        return await _ledger_read(lambda db: reports.summary(
+            db, start or None, end or None, by=by, task_type=task_type or None))
 
     @app.get("/api/usage")
     async def usage() -> dict:

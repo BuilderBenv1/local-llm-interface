@@ -79,3 +79,41 @@ or `FORGE_LEDGER=0` in the environment for one process.
 `forge/ledger/migrations/NNN_name.sql`, applied in order by the writer at
 start, each recorded in `schema_migrations`. Change the schema with a new
 file; never edit one that has already run.
+
+## Cost per task
+
+Migration 004 adds two views:
+
+- `task_members(root_id, id)`: every execution with the root of its task,
+  following `parent_id` to any depth.
+- `task_costs`: one row per task. It includes total `cost_usd`, `latency_ms`
+  (the sum of the calls' own durations, so model time rather than wall
+  clock), `model_calls`, `avoided_calls`, token totals including cache
+  tokens, `unknown_cost_calls`, `final_outcome` (the outcome of the last
+  execution, which is the answer the user saw), and `route` (`engine:model`
+  of the root, or `cache` / `code` / `classifier`).
+
+`forge/ledger/reports.py` aggregates over a date range, grouped by task type
+or by route. It gives median and p90 cost per task, median and p90 latency,
+and acceptance, escalation, retry and failure rates. Two rules keep the
+figures honest:
+
+- Cost medians use only tasks whose every call has a known cost. Tasks with
+  an unknown cost are counted in `unknown_cost_tasks` and never summed as
+  zero.
+- Rates use only judged tasks. A final outcome of `unknown`, such as the
+  still-open last turn of a chat, is counted in `unjudged`.
+
+The views scan the whole ledger on each query: about 1s for 40k rows, which
+is roughly a busy month. That's fine for a single machine, and an index
+won't help a recursive view. If it ever gets slow, the fix is a
+materialised `task_id` column filled in by the writer.
+
+Endpoints:
+
+- `GET /api/ledger/summary?start=YYYY-MM-DD&end=YYYY-MM-DD&by=task_type|route`
+  (defaults to the last 30 days)
+- `GET /api/ledger/tasks?start=&end=&task_type=&route=&session=&limit=`
+
+In the UI, the **Costs** tab leads with median cost per task, followed by
+tables by task type or route and the most recent tasks.

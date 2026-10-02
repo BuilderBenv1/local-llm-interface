@@ -25,6 +25,9 @@
   --hazard:repeating-linear-gradient(45deg,var(--amber) 0 4px,transparent 4px 8px);
 }
 *{box-sizing:border-box}
+/* `hidden` must win over a panel's own display:flex, or every mode's panel
+   stacks into the same grid cell. */
+[hidden]{display:none !important}
 html,body{height:100%;margin:0}
 body{background:var(--bed);color:var(--tx);font:14px/1.5 var(--ui);
      -webkit-font-smoothing:antialiased;overflow:hidden}
@@ -307,6 +310,45 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
             font-family:var(--mono);font-size:10.5px;color:var(--dim)}
 .bar{flex:1;height:3px;background:var(--well);max-width:190px}
 .bar i{display:block;height:100%;background:var(--amber);width:0}
+
+/* ── costs ──────────────────────────────────────────────────────────────
+   Cost per task is the headline: what one piece of work cost, end to end,
+   not what a token cost. Figures are mono and right-aligned so columns
+   compare at a glance; amber marks the one number that matters most.    */
+.costs{grid-area:main;display:flex;flex-direction:column;overflow:hidden}
+.costs .rig input[type=date]{background:var(--sunken);border:1px solid var(--line);
+     color:var(--hi);font-family:var(--mono);font-size:11.5px;padding:3px 6px;
+     color-scheme:dark}
+.clist{flex:1;overflow-y:auto;padding:14px 18px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:9px;
+       margin-bottom:16px}
+.tile{border:1px solid var(--line);background:var(--panel);padding:10px 12px}
+.tile .sign{display:block;margin-bottom:5px}
+.tile b{display:block;font-family:var(--mono);font-size:20px;font-weight:400;
+        color:var(--hi);line-height:1.2}
+.tile.lead{border-left:3px solid var(--amber)}
+.tile.lead b{color:var(--amber-hi);font-size:24px}
+.tile small{display:block;margin-top:3px;font-family:var(--mono);font-size:10px;
+            color:var(--dim)}
+.cwrap{overflow-x:auto;margin:6px 0 18px}
+.ctab{width:100%;border-collapse:collapse;font-size:12px}
+.ctab th{font-family:var(--sign);font-size:9.5px;letter-spacing:.12em;
+         text-transform:uppercase;color:var(--lo);font-weight:600;text-align:right;
+         padding:5px 8px;border-bottom:1px solid var(--line-2);white-space:nowrap}
+.ctab td{font-family:var(--mono);text-align:right;padding:5px 8px;color:var(--tx);
+         border-bottom:1px solid var(--faint);white-space:nowrap}
+.ctab th:first-child,.ctab td:first-child{text-align:left}
+.ctab td:first-child{color:var(--hi);overflow-wrap:anywhere;white-space:normal}
+.ctab tr:hover td{background:var(--raised)}
+.ctab td.lead{color:var(--amber-hi)}
+.ctab td.na{color:var(--dim)}
+.seg{display:flex;border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
+.seg button{font-family:var(--sign);font-size:9.5px;letter-spacing:.12em;
+            text-transform:uppercase;padding:4px 9px;color:var(--dim);background:var(--raised)}
+.seg button[aria-pressed=true]{background:var(--well);color:var(--hi)}
+.cnote{font-family:var(--mono);font-size:10.5px;color:var(--dim);margin:-10px 0 16px}
+h3.ch{margin:4px 0 2px;font-family:var(--sign);font-size:11px;letter-spacing:.14em;
+      text-transform:uppercase;color:var(--hi)}
 </style>
 </head>
 <body>
@@ -317,6 +359,7 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
       <button id="modeBuild" aria-pressed="true">Build</button>
       <button id="modeAsk" aria-pressed="false">Ask</button>
       <button id="modeModels" aria-pressed="false">Models</button>
+      <button id="modeCosts" aria-pressed="false">Costs</button>
     </div>
     <div class="pick" id="wfPick"><span class="sign">Workflow</span>
       <select id="wfSel"></select></div>
@@ -369,6 +412,21 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
       <button class="btn btn-sm" id="scanClaudeBtn">Ask Claude to judge</button>
     </div>
     <div class="mlist" id="mlist"><p class="msg">No scan yet.</p></div>
+  </section>
+
+  <section class="costs" id="costs" hidden>
+    <div class="rig">
+      <span class="sign">From</span><input type="date" id="cStart">
+      <span class="sign">To</span><input type="date" id="cEnd">
+      <span class="sign">Group by</span>
+      <div class="seg" id="cBy">
+        <button data-by="task_type" aria-pressed="true">Task type</button>
+        <button data-by="route" aria-pressed="false">Route</button>
+      </div>
+      <span class="grow"></span>
+      <button class="btn btn-sm" id="cRefresh">Refresh</button>
+    </div>
+    <div class="clist" id="clist"><p class="msg">Loading…</p></div>
   </section>
 
   <aside class="side">

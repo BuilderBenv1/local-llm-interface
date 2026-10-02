@@ -510,18 +510,29 @@ function setMode(mode) {
   const build = mode === 'build';
   const ask = mode === 'ask';
   const models = mode === 'models';
+  const costs = mode === 'costs';
   $('modeBuild').setAttribute('aria-pressed', String(build));
   $('modeAsk').setAttribute('aria-pressed', String(ask));
   $('modeModels').setAttribute('aria-pressed', String(models));
+  $('modeCosts').setAttribute('aria-pressed', String(costs));
   $('main').hidden = !build;
   $('ask').hidden = !ask;
   $('models').hidden = !models;
+  $('costs').hidden = !costs;
   $('wfPick').hidden = !build;
   $('runBtn').hidden = !build;
   $('newBtn').hidden = !build;
   if (build) {
     $('railHead').textContent = 'Workflows';
     loadWorkflows(); loadRuns();
+    return;
+  }
+  if (costs) {
+    $('railHead').textContent = 'Costs';
+    $('wfList').innerHTML = `<p class="msg" style="white-space:normal">One task is a
+      chat turn or a workflow step, with every call it made. Kimi reports no
+      cost; Claude's is the API-equivalent figure, not subscription spend.</p>`;
+    loadCosts();
     return;
   }
   if (models) {
@@ -730,6 +741,86 @@ async function send(regenerate = false) {
   }
 }
 
+// ─── costs ─────────────────────────────────────────────────────────────────
+// Cost per task, not per token, is the headline number.
+const C = { by: 'task_type' };
+
+const usd = (v) => (v === null || v === undefined) ? '—'
+  : v === 0 ? '$0' : v < 0.01 ? `$${v.toFixed(5)}` : `$${v.toFixed(4)}`;
+const pct = (v) => (v === null || v === undefined) ? '—' : `${(v * 100).toFixed(0)}%`;
+const ms = (v) => (v === null || v === undefined) ? '—'
+  : v >= 1000 ? `${(v / 1000).toFixed(1)}s` : `${Math.round(v)}ms`;
+const na = (v) => (v === null || v === undefined) ? ' class="na"' : '';
+
+function costRange() {
+  const iso = (d) => d.toISOString().slice(0, 10);
+  if (!$('cEnd').value) $('cEnd').value = iso(new Date());
+  if (!$('cStart').value) $('cStart').value = iso(new Date(Date.now() - 29 * 864e5));
+  return `start=${$('cStart').value}&end=${$('cEnd').value}`;
+}
+
+async function loadCosts() {
+  const q = costRange();
+  let d;
+  try {
+    d = await api(`/api/ledger/summary?${q}&by=${C.by}`);
+  } catch (e) {
+    $('clist').innerHTML = `<p class="msg bad">${esc(e.message)}</p>`;
+    return;
+  }
+  const t = d.totals;
+  const tile = (label, value, note, lead) => `<div class="tile${lead ? ' lead' : ''}">
+    <span class="sign">${label}</span><b>${value}</b>${note ? `<small>${note}</small>` : ''}</div>`;
+  const tiles = `<div class="tiles">
+    ${tile('Median cost per task', usd(t.median_cost_usd), `p90 ${usd(t.p90_cost_usd)}`, true)}
+    ${tile('Tasks', t.tasks.toLocaleString(), `${t.avoided_tasks} answered without a model`)}
+    ${tile('Acceptance', pct(t.acceptance_rate), `${t.judged} judged · ${t.unjudged} still open`)}
+    ${tile('Escalation', pct(t.escalation_rate), `retried ${pct(t.retry_rate)} · failed ${pct(t.failure_rate)}`)}
+    ${tile('Total cost', usd(t.total_cost_usd), t.unknown_cost_tasks
+      ? `+ ${t.unknown_cost_tasks} tasks of unknown cost` : 'every cost known')}
+  </div>`;
+  const notes = [];
+  if (t.unknown_cost_tasks) notes.push(`${t.unknown_cost_tasks} tasks have an unknown cost and are left out of the cost figures`);
+  if (t.unjudged) notes.push(`rates are over judged tasks only`);
+
+  const rows = d.groups.map((g) => `<tr>
+    <td>${esc(g.key)}</td>
+    <td>${g.tasks}</td>
+    <td class="lead"${na(g.median_cost_usd)}>${usd(g.median_cost_usd)}</td>
+    <td${na(g.p90_cost_usd)}>${usd(g.p90_cost_usd)}</td>
+    <td${na(g.acceptance_rate)}>${pct(g.acceptance_rate)}</td>
+    <td${na(g.escalation_rate)}>${pct(g.escalation_rate)}</td>
+    <td>${g.judged}</td>
+    <td>${g.model_calls}</td>
+    <td>${g.avoided_calls}</td>
+    <td${na(g.median_latency_ms)}>${ms(g.median_latency_ms)}</td>
+    <td${g.unknown_cost_tasks ? '' : ' class="na"'}>${g.unknown_cost_tasks || '—'}</td>
+  </tr>`).join('');
+  const table = d.groups.length ? `<h3 class="ch">By ${C.by === 'route' ? 'route' : 'task type'}</h3>
+    <div class="cwrap"><table class="ctab"><thead><tr>
+      <th>${C.by === 'route' ? 'Route' : 'Task type'}</th><th>Tasks</th>
+      <th>Median / task</th><th>p90 / task</th><th>Accepted</th><th>Escalated</th>
+      <th>Judged</th><th>Model calls</th><th>Avoided</th><th>Median latency</th>
+      <th>Unknown cost</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : '<p class="msg">No tasks in this range yet.</p>';
+
+  const recent = await api(`/api/ledger/tasks?${q}&limit=25`).catch(() => []);
+  const rrows = recent.map((r) => `<tr>
+    <td>${esc(r.task_type)} · ${esc(r.route)}</td>
+    <td>${esc((r.created_at || '').replace('T', ' ').slice(0, 19))}</td>
+    <td class="${r.unknown_cost_calls ? 'na' : 'lead'}">${r.unknown_cost_calls ? '—' : usd(r.cost_usd)}</td>
+    <td>${r.model_calls}</td><td>${r.avoided_calls}</td>
+    <td>${ms(r.latency_ms)}</td><td>${esc(r.final_outcome)}</td></tr>`).join('');
+  const recentTable = recent.length ? `<h3 class="ch">Recent tasks</h3>
+    <div class="cwrap"><table class="ctab"><thead><tr><th>Task</th><th>Started (UTC)</th><th>Cost</th>
+    <th>Model calls</th><th>Avoided</th><th>Model time</th><th>Outcome</th></tr></thead>
+    <tbody>${rrows}</tbody></table></div>` : '';
+
+  $('clist').innerHTML = tiles
+    + (notes.length ? `<p class="cnote">${esc(notes.join(' · '))}</p>` : '')
+    + table + recentTable;
+}
+
 // ─── models ────────────────────────────────────────────────────────────────
 const M = { scan: null, busy: false };
 
@@ -889,6 +980,17 @@ $('mdSel').addEventListener('change', labelScanButton);
 $('modeBuild').onclick = () => setMode('build');
 $('modeAsk').onclick = () => setMode('ask');
 $('modeModels').onclick = () => setMode('models');
+$('modeCosts').onclick = () => setMode('costs');
+$('cRefresh').onclick = () => loadCosts();
+$('cStart').onchange = $('cEnd').onchange = () => loadCosts();
+document.querySelectorAll('#cBy button').forEach((b) => {
+  b.onclick = () => {
+    C.by = b.dataset.by;
+    document.querySelectorAll('#cBy button').forEach((x) =>
+      x.setAttribute('aria-pressed', String(x === b)));
+    loadCosts();
+  };
+});
 $('sendBtn').onclick = () => send();
 $('regenBtn').onclick = () => send(true);
 $('thinkTgl').onclick = () => {
