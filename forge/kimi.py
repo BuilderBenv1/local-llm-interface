@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from forge import ledger
+
 PREFIX = "kimi:"
 CONFIG = Path.home() / ".kimi-code" / "config.toml"
 BUNDLED = Path.home() / ".kimi-code" / "bin"
@@ -108,12 +110,25 @@ async def send(
         argv += ["-r", session_id]
 
     result = KimiResult()
+    # Claude and Kimi keep their own transcripts server-side, so the context
+    # strategy here is the engine's, not ours.
+    call = ledger.Call(engine="kimi", model=alias(model) or None,
+                       context_strategy="engine_session")
+    user_on_text = on_text
+
+    def on_text(chunk: str) -> None:                            # noqa: F811
+        call.first_token()
+        if user_on_text:
+            user_on_text(chunk)
+
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv, cwd=str(cwd) if cwd else None,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     except Exception as e:                                      # noqa: BLE001
-        return KimiResult(error=f"Could not start Kimi: {e}")
+        failed = KimiResult(error=f"Could not start Kimi: {e}")
+        call.close(done_reason="error", error=failed.error)
+        return failed
 
     async def pump() -> None:
         assert proc.stdout is not None
@@ -130,6 +145,10 @@ async def send(
     try:
         await asyncio.wait_for(pump(), timeout=timeout)
         await proc.wait()
+    except asyncio.CancelledError:
+        proc.kill()
+        call.close(done_reason="cancelled", error="cancelled")
+        raise
     except asyncio.TimeoutError:
         proc.kill()
         result.error = result.error or f"Kimi did not answer within {timeout:.0f}s."
@@ -145,6 +164,10 @@ async def send(
                 pass
         detail = stderr.decode("utf-8", "replace").strip().splitlines()
         result.error = detail[-1] if detail else "Kimi returned nothing."
+    # Kimi's CLI reports neither tokens nor cost. NULL means unknown; a zero
+    # here would read as free and flatter every report it touched.
+    call.close(done_reason="error" if result.error else "stop",
+               error=result.error)
     return result
 
 

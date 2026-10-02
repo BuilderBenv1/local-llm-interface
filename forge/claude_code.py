@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from forge import ledger
+
 PREFIX = "claude:"
 
 # Aliases the CLI resolves to whatever the current model is, so this list does
@@ -88,12 +90,25 @@ async def send(
         argv += ["--allowed-tools", ""]
 
     result = ClaudeResult()
+    # Claude and Kimi keep their own transcripts server-side, so the context
+    # strategy here is the engine's, not ours.
+    call = ledger.Call(engine="claude", model=alias(model) or None,
+                       context_strategy="engine_session")
+    user_on_text = on_text
+
+    def on_text(chunk: str) -> None:                            # noqa: F811
+        call.first_token()
+        if user_on_text:
+            user_on_text(chunk)
+
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv, cwd=str(cwd) if cwd else None,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     except Exception as e:                                      # noqa: BLE001
-        return ClaudeResult(error=f"Could not start Claude Code: {e}")
+        failed = ClaudeResult(error=f"Could not start Claude Code: {e}")
+        call.close(done_reason="error", error=failed.error)
+        return failed
 
     async def pump() -> None:
         assert proc.stdout is not None
@@ -110,6 +125,10 @@ async def send(
     try:
         await asyncio.wait_for(pump(), timeout=timeout)
         await proc.wait()
+    except asyncio.CancelledError:
+        proc.kill()
+        call.close(done_reason="cancelled", error="cancelled")
+        raise
     except asyncio.TimeoutError:
         proc.kill()
         result.error = result.error or f"Claude Code did not answer within {timeout:.0f}s."
@@ -125,6 +144,13 @@ async def send(
                 pass
         detail = stderr.decode("utf-8", "replace").strip().splitlines()
         result.error = detail[-1] if detail else "Claude Code returned nothing."
+    call.close(input_tokens=result.input_tokens or None,
+               output_tokens=result.output_tokens or None,
+               # The CLI's figure: what this turn would cost on the API. On a
+               # subscription it is not money spent, and reports say so.
+               cost_usd=result.cost_usd if (result.cost_usd or not result.error) else None,
+               done_reason="error" if result.error else "stop",
+               error=result.error)
     return result
 
 

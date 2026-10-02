@@ -19,6 +19,7 @@ from forge.agents import AgentDef
 from forge.library import load_agents
 from forge.harness import agent as agent_node
 from forge.harness.graph import Node, Workflow
+from forge import ledger
 from forge.llm import Engine, ModelUnavailable, OllamaError, estimate_tokens
 from forge.routing import Decision, NoEligibleEngine, Router, TaskSpec, complexity_of
 from forge.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
@@ -327,25 +328,38 @@ class Runner:
                                            "model": model_label})
         started = time.time()
         failure_kind = ""
-        try:
-            handler = {
-                "agent": self._run_agent,
-                "tool": self._run_tool,
-                "branch": self._run_branch,
-                "map": self._run_map,
-                "human": self._run_human,
-                "subflow": self._run_subflow,
-            }.get(node.kind)
-            if handler is None:
-                raise RuntimeError(f"'{node.kind}' is not a node kind Forge knows.")
-            await handler(node)
-            node.status = "done"
-        except ModelUnavailable as e:
-            node.status, node.error, failure_kind = "failed", str(e), "unavailable"
-        except OllamaError as e:
-            node.status, node.error, failure_kind = "failed", str(e), "engine_error"
-        except Exception as e:                                  # noqa: BLE001
-            node.status, node.error, failure_kind = "failed", str(e), "error"
+        definition = self.agents.get(node.agent) if node.kind == "agent" else None
+        with ledger.task(
+            session_id=self.state.id,
+            task_type=(definition.task_type if definition and definition.task_type
+                       else "unknown"),
+            tier=str(node.complexity or (definition.effort if definition else "")) or None,
+            prompt_version=ledger.prompt_hash(definition.prompt) if definition else None,
+            context_strategy="full") as ledger_task:
+            try:
+                handler = {
+                    "agent": self._run_agent,
+                    "tool": self._run_tool,
+                    "branch": self._run_branch,
+                    "map": self._run_map,
+                    "human": self._run_human,
+                    "subflow": self._run_subflow,
+                }.get(node.kind)
+                if handler is None:
+                    raise RuntimeError(f"'{node.kind}' is not a node kind Forge knows.")
+                await handler(node)
+                node.status = "done"
+            except ModelUnavailable as e:
+                node.status, node.error, failure_kind = "failed", str(e), "unavailable"
+            except OllamaError as e:
+                node.status, node.error, failure_kind = "failed", str(e), "engine_error"
+            except Exception as e:                                  # noqa: BLE001
+                node.status, node.error, failure_kind = "failed", str(e), "error"
+        # A step that finished is accepted - the run moved on from it, the
+        # same signal as a user moving on in chat. Calls that already failed
+        # inside a step that recovered keep their own 'failed'.
+        ledger.mark(ledger_task.ids,
+                    "accepted" if node.status == "done" else "failed")
 
         await self.log.emit("node.end", {
             "id": node.id, "status": node.status, "error": node.error,

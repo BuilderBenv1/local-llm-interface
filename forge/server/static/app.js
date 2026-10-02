@@ -564,6 +564,7 @@ async function newChat() {
   const c = await api('/api/chats', json({ model: $('mdSel').value, think: A.think }));
   A.chat = c.id;
   $('thread').innerHTML = '';
+  syncRegen();
   await loadChats();
   $('say').focus();
 }
@@ -586,6 +587,7 @@ async function openChat(id) {
     (m.tools || []).forEach((x) => call(t, x.tool, x.ok, x.error));
   });
   scroll();
+  syncRegen();
   await loadChats();
 }
 
@@ -632,15 +634,26 @@ function setBusy(on) {
   A.busy = on;
   $('sendBtn').disabled = on;
   $('sendBtn').textContent = on ? 'Thinking' : 'Send';
+  syncRegen();
 }
 
-async function send() {
-  const text = $('say').value.trim();
-  if (!text || A.busy) return;
-  if (!A.chat) await newChat();
-  $('say').value = '';
-  $('say').style.height = 'auto';
-  turn('you').say.textContent = text;
+// Regenerate is offered only when the thread ends on an answer.
+function syncRegen() {
+  const last = $('thread').lastElementChild;
+  $('regenBtn').hidden = A.busy || !A.chat || !last || !last.matches('.turn.me');
+}
+
+async function send(regenerate = false) {
+  const text = regenerate ? '' : $('say').value.trim();
+  if ((!text && !regenerate) || A.busy) return;
+  if (regenerate) {
+    $('thread').lastElementChild?.remove();
+  } else {
+    if (!A.chat) await newChat();
+    $('say').value = '';
+    $('say').style.height = 'auto';
+    turn('you').say.textContent = text;
+  }
 
   const me = turn('me', $('mdSel').value);
   me.el.dataset.live = 'true';
@@ -650,7 +663,7 @@ async function send() {
   let pending = null;
   try {
     const r = await fetch(`/api/chats/${A.chat}/send`, json({
-      text, think: A.think, tools: A.tools,
+      text, regenerate, think: A.think, tools: A.tools,
       model: $('mdSel').value, context: S.ctx,
     }));
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
@@ -864,7 +877,8 @@ $('mdSel').addEventListener('change', labelScanButton);
 $('modeBuild').onclick = () => setMode('build');
 $('modeAsk').onclick = () => setMode('ask');
 $('modeModels').onclick = () => setMode('models');
-$('sendBtn').onclick = send;
+$('sendBtn').onclick = () => send();
+$('regenBtn').onclick = () => send(true);
 $('thinkTgl').onclick = () => {
   A.think = !A.think;
   $('thinkTgl').setAttribute('aria-pressed', String(A.think));

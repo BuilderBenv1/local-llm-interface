@@ -20,7 +20,8 @@ from forge import chat as chatmod
 from forge import claude_code
 from forge import kimi as kimimod
 from forge import discover, hub, profile as profiles, pull
-from forge import library
+from forge import ledger, library
+from forge.ledger import db as ledger_db
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
 from forge.llm import Engine
@@ -126,6 +127,7 @@ def create_app() -> FastAPI:
         for entry in live.values():
             entry.runner.stop()
         await engine.aclose()
+        await asyncio.to_thread(ledger.flush)
 
     # ------------------------------------------------------------- status --
     @app.get("/api/status")
@@ -510,7 +512,12 @@ def create_app() -> FastAPI:
         if c is None:
             raise HTTPException(404, "No such chat.")
         text = (payload.get("text") or "").strip()
-        if not text:
+        # Regenerate re-asks the last question; the answer it replaces is
+        # recorded as retried in the ledger.
+        regen = bool(payload.get("regenerate"))
+        if regen and chatmod.last_answer(c) is None:
+            raise HTTPException(400, "There is no answer to regenerate.")
+        if not text and not regen:
             raise HTTPException(400, "Say something first.")
 
         model = payload.get("model") or c.model
@@ -556,10 +563,11 @@ def create_app() -> FastAPI:
 
             async def work() -> None:
                 try:
-                    msg = await chatmod.send(
-                        c, text, engine, tools, tool_ctx, model=model,
-                        context_window=ctx_window, on_text=on_text,
-                        on_event=on_event)
+                    kw = dict(model=model, context_window=ctx_window,
+                              on_text=on_text, on_event=on_event)
+                    msg = await (chatmod.regenerate(c, engine, tools, tool_ctx, **kw)
+                                 if regen else
+                                 chatmod.send(c, text, engine, tools, tool_ctx, **kw))
                     await queue.put(("done", {"tools": msg.tools,
                                               "title": c.title,
                                               "compactions": c.compactions,
@@ -729,6 +737,30 @@ def create_app() -> FastAPI:
     async def preset_delete(pid: str) -> dict:
         library.delete_preset(pid)
         return {"ok": True}
+
+    # ------------------------------------------------------------ ledger --
+    @app.get("/api/ledger/health")
+    async def ledger_health() -> dict:
+        return ledger.health()
+
+    @app.get("/api/ledger/executions")
+    async def ledger_executions(session: str = "", limit: int = 100) -> list[dict]:
+        """The raw ledger, newest first. Flushes first so what you just did is
+        in it - this is an inspection endpoint, never on a model call."""
+        def read() -> list[dict]:
+            ledger.flush()
+            db = ledger_db.connect(ledger.health()["path"])
+            try:
+                ledger_db.migrate(db)
+                sql, args = "SELECT * FROM executions", ()
+                if session:
+                    sql, args = sql + " WHERE session_id = ?", (session,)
+                rows = db.execute(sql + " ORDER BY created_at DESC LIMIT ?",
+                                  (*args, max(1, min(limit, 1000)))).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                db.close()
+        return await asyncio.to_thread(read)
 
     @app.get("/api/usage")
     async def usage() -> dict:

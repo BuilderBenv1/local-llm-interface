@@ -22,6 +22,7 @@ from forge.harness.agent import (NO_TOOLS_LEFT, STUCK, clean_reply,
                                  extract_tool_call, strip_tool_calls,
                                  _build_system)
 from forge import claude_code
+from forge import ledger
 from forge import kimi as kimimod
 from forge.llm import Engine, estimate_tokens
 from forge.tools.base import Tool, ToolContext, ToolResult
@@ -53,6 +54,7 @@ class Message:
     engine: str = "local"          # local | claude - never inferred, recorded
     model: str = ""
     cost: float = 0.0
+    executions: list[str] = field(default_factory=list)   # ledger rows behind it
 
 
 @dataclass
@@ -174,7 +176,64 @@ async def compact(chat: Chat, engine: Engine, model: str, context_window: int,
     return True
 
 
-async def send(
+def last_answer(chat: Chat) -> Message | None:
+    for m in reversed(chat.messages):
+        if m.role == "assistant":
+            return m
+        if m.role == "user":
+            return None
+    return None
+
+
+async def send(chat: Chat, text: str, engine: Engine, tools: list[Tool],
+               ctx: ToolContext, *, model: str, **kw: Any) -> Message:
+    """One user turn, recorded in the ledger as one task.
+
+    Sending a new message is the signal that the previous answer was good
+    enough to move on from, so that turn is marked accepted here - lazily,
+    and only if nothing (a regenerate, a failure) already said otherwise.
+    """
+    previous = last_answer(chat)
+    if previous is not None:
+        ledger.mark(previous.executions, "accepted")
+    return await _turn(chat, text, engine, tools, ctx, model=model, **kw)
+
+
+async def regenerate(chat: Chat, engine: Engine, tools: list[Tool],
+                     ctx: ToolContext, *, model: str, **kw: Any) -> Message:
+    """Ask the last question again. The answer being replaced is marked
+    retried - the one outcome signal a user gives without being asked.
+
+    On Claude and Kimi the engine's own session already holds the earlier
+    answer, so the model sees it was asked twice. That is how those CLIs
+    work; forking their sessions is not something this can do.
+    """
+    last = last_answer(chat)
+    if last is None:
+        raise ValueError("There is no answer to regenerate.")
+    ledger.mark(last.executions, "retried")
+    chat.messages.remove(last)
+    if not chat.messages or chat.messages[-1].role != "user":
+        raise ValueError("There is no question to ask again.")
+    question = chat.messages.pop()
+    return await _turn(chat, question.content, engine, tools, ctx,
+                       model=model, **kw)
+
+
+async def _turn(chat: Chat, text: str, engine: Engine, tools: list[Tool],
+                ctx: ToolContext, *, model: str, **kw: Any) -> Message:
+    hosted = claude_code.is_claude(model) or kimimod.is_kimi(model)
+    with ledger.task(session_id=chat.id, task_type="unknown",
+                     context_strategy=None if hosted else "full",
+                     prompt_version=(None if hosted else ledger.prompt_hash(
+                         _build_system(SYSTEM, tools) if tools else SYSTEM))) as t:
+        message = await _answer(chat, text, engine, tools, ctx, model=model, **kw)
+    message.executions = list(t.ids)
+    save(chat)
+    return message
+
+
+async def _answer(
     chat: Chat,
     text: str,
     engine: Engine,
@@ -188,7 +247,7 @@ async def send(
     on_text: Callable[[str], None] | None = None,
     on_event: Callable[[str, dict], Awaitable[None]] | None = None,
 ) -> Message:
-    """One user turn: compact if needed, then run the bounded tool loop."""
+    """Compact if needed, then run the bounded tool loop."""
     chat.messages.append(Message("user", text))
     if chat.title == "New chat":
         chat.title = (text.strip().splitlines()[0] or "Chat")[:60]

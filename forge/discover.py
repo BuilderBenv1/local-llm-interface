@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from forge import claude_code, hub, kimi as kimimod, profile as profiles
+from forge import claude_code, hub, kimi as kimimod, ledger, profile as profiles
 from forge.llm import Engine
 
 NL = chr(10)
@@ -150,6 +150,12 @@ def _question(entry: dict, card: str, who: str) -> str:
 
 
 async def _judge_local(engine: Engine, model: str, question: str) -> str:
+    with ledger.task(session_id="discover", task_type="model_judging",
+                     prompt_version=ledger.prompt_hash(JUDGE_SYSTEM)):
+        return await _judge_local_call(engine, model, question)
+
+
+async def _judge_local_call(engine: Engine, model: str, question: str) -> str:
     result = await engine.chat(
         model,
         [{"role": "system", "content": JUDGE_SYSTEM},
@@ -162,10 +168,12 @@ async def _judge_hosted(model: str, question: str) -> str:
     """Claude or Kimi. Neither takes a separate system prompt in one-shot
     mode, so the instructions ride in front of the question."""
     prompt = JUDGE_SYSTEM + NL + NL + question
-    if kimimod.is_kimi(model):
-        outcome = await kimimod.send(prompt, model=model)
-    else:
-        outcome = await claude_code.send(prompt, model=model, allow_tools=False)
+    with ledger.task(session_id="discover", task_type="model_judging",
+                     prompt_version=ledger.prompt_hash(JUDGE_SYSTEM)):
+        if kimimod.is_kimi(model):
+            outcome = await kimimod.send(prompt, model=model)
+        else:
+            outcome = await claude_code.send(prompt, model=model, allow_tools=False)
     return outcome.text or outcome.error
 
 

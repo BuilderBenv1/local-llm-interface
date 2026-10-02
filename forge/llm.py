@@ -17,6 +17,8 @@ from typing import Any, Callable
 
 import httpx
 
+from forge import ledger
+
 DEFAULT_HOST = "http://127.0.0.1:11434"
 
 CONTINUE_HINT = (
@@ -180,25 +182,41 @@ class Engine:
             body["options"]["stop"] = stop
 
         out = Completion(model=model)
-        async with self._client.stream("POST", "/api/chat", json=body) as r:
-            if r.status_code >= 400:
-                await r.aread()
-                self._raise(r)
-            async for line in r.aiter_lines():
-                if not line.strip():
-                    continue
-                chunk = json.loads(line)
-                msg = chunk.get("message") or {}
-                if t := msg.get("thinking"):
-                    out.thinking += t
-                if c := msg.get("content"):
-                    out.text += c
-                    if on_text:
-                        on_text(c)
-                if chunk.get("done"):
-                    out.done_reason = chunk.get("done_reason", "stop")
-                    out.prompt_tokens = chunk.get("prompt_eval_count", 0)
-                    out.output_tokens = chunk.get("eval_count", 0)
+        # Each round is its own ledger row: a continuation is a real, billed
+        # call, and the Completion that reaches the caller only carries the
+        # last round's token counts.
+        call = ledger.Call(engine="ollama", model=model)
+        try:
+            async with self._client.stream("POST", "/api/chat", json=body) as r:
+                if r.status_code >= 400:
+                    await r.aread()
+                    self._raise(r)
+                async for line in r.aiter_lines():
+                    if not line.strip():
+                        continue
+                    chunk = json.loads(line)
+                    msg = chunk.get("message") or {}
+                    if t := msg.get("thinking"):
+                        call.first_token()
+                        out.thinking += t
+                    if c := msg.get("content"):
+                        call.first_token()
+                        out.text += c
+                        if on_text:
+                            on_text(c)
+                    if chunk.get("done"):
+                        out.done_reason = chunk.get("done_reason", "stop")
+                        out.prompt_tokens = chunk.get("prompt_eval_count", 0)
+                        out.output_tokens = chunk.get("eval_count", 0)
+        except BaseException as e:
+            call.close(input_tokens=out.prompt_tokens or None,
+                       output_tokens=out.output_tokens or None, cost_usd=0.0,
+                       done_reason="error", error=f"{type(e).__name__}: {e}")
+            raise
+        # Local inference has no bill. Electricity is real but not measured,
+        # so this is the marginal API cost, which is zero.
+        call.close(input_tokens=out.prompt_tokens, output_tokens=out.output_tokens,
+                   cost_usd=0.0, done_reason=out.done_reason)
         return out
 
     @staticmethod
