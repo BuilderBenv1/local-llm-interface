@@ -21,6 +21,13 @@ DEFAULTS: dict[str, Any] = {
     "ledger": {
         "enabled": True,
     },
+    # Context strategy per task type: full | trimmed | summary, with the
+    # number of recent exchanges kept verbatim, e.g.
+    #   {"unknown": {"strategy": "trimmed", "turns": 4}}
+    # Empty means full for everything - the behaviour before this existed.
+    "context": {
+        "task_types": {},
+    },
     # The no-model route: cache, then code, then a classifier, before any
     # engine is chosen. The stage is on, but every route in it is opt-in, so
     # with these defaults nothing is answered without a model.

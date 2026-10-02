@@ -25,6 +25,7 @@ from forge import claude_code
 from forge import ledger, preroute
 from forge import kimi as kimimod
 from forge.llm import Engine, estimate_tokens
+from forge.routing.context import ContextPlan, plan as plan_context
 from forge.tools.base import Tool, ToolContext, ToolResult
 
 CHATS = Path.home() / ".forge" / "chats"
@@ -129,14 +130,28 @@ def delete(chat_id: str) -> None:
 
 
 # ----------------------------------------------------------------- turn ----
-def _build_messages(chat: Chat, tools: list[Tool]) -> list[dict]:
+def _build_messages(chat: Chat, tools: list[Tool],
+                    plan: ContextPlan | None = None) -> list[dict]:
+    """The prompt for this turn, shaped by the context strategy.
+
+    full     every stored turn, plus the notes from any earlier compaction
+    summary  the same - the difference is that summary compacts eagerly, so
+             by the time this runs only the last few turns are left verbatim
+    trimmed  the system prompt and the last few exchanges, nothing older and
+             no notes. The transcript itself is untouched; older turns are
+             simply not sent.
+    """
+    trimmed = plan is not None and plan.strategy == "trimmed"
     system = _build_system(SYSTEM, tools) if tools else SYSTEM
-    if chat.summary:
+    if chat.summary and not trimmed:
         system += f"\n\n## Earlier in this conversation\n\n{chat.summary}"
+    turns = [m for m in chat.messages if m.role in ("user", "assistant")]
+    if trimmed:
+        turns = turns[-(plan.turns * 2 + 1):]       # +1: the question being asked
+        while turns and turns[0].role != "user":
+            turns = turns[1:]
     out = [{"role": "system", "content": system}]
-    for m in chat.messages:
-        if m.role in ("user", "assistant"):
-            out.append({"role": m.role, "content": m.content})
+    out += [{"role": m.role, "content": m.content} for m in turns]
     return out
 
 
@@ -220,14 +235,19 @@ async def regenerate(chat: Chat, engine: Engine, tools: list[Tool],
                        model=model, **kw)
 
 
+CHAT_TASK_TYPE = "unknown"         # nothing classifies a chat turn
+
+
 async def _turn(chat: Chat, text: str, engine: Engine, tools: list[Tool],
                 ctx: ToolContext, *, model: str, **kw: Any) -> Message:
     hosted = claude_code.is_claude(model) or kimimod.is_kimi(model)
-    with ledger.task(session_id=chat.id, task_type="unknown",
-                     context_strategy=None if hosted else "full",
+    plan = plan_context(CHAT_TASK_TYPE, "claude" if hosted else "ollama")
+    with ledger.task(session_id=chat.id, task_type=CHAT_TASK_TYPE,
+                     context_strategy=plan.strategy,
                      prompt_version=(None if hosted else ledger.prompt_hash(
                          _build_system(SYSTEM, tools) if tools else SYSTEM))) as t:
-        message = await _answer(chat, text, engine, tools, ctx, model=model, **kw)
+        message = await _answer(chat, text, engine, tools, ctx, model=model,
+                                plan=plan, **kw)
     message.executions = list(t.ids)
     save(chat)
     return message
@@ -244,6 +264,7 @@ async def _answer(
     context_window: int = 16384,
     max_output_tokens: int = 2000,
     max_tool_calls: int = 6,
+    plan: ContextPlan | None = None,
     on_text: Callable[[str], None] | None = None,
     on_event: Callable[[str, dict], Awaitable[None]] | None = None,
 ) -> Message:
@@ -262,8 +283,16 @@ async def _answer(
 
     # Compact BEFORE sending, never after. Discovering the prompt was too big
     # by having it silently truncated is the failure we are avoiding.
+    # The summary strategy folds everything older than the last few turns
+    # into notes every turn, rather than waiting for the window to fill.
+    if plan is not None and plan.strategy == "summary":
+        if await compact(chat, engine, model, context_window,
+                         keep_recent=plan.turns * 2 + 1):
+            if on_event:
+                await on_event("compacting", {"turns": len(chat.messages)})
+
     budget = context_window - max_output_tokens - 400
-    while _prompt_size(_build_messages(chat, tools)) > budget:
+    while _prompt_size(_build_messages(chat, tools, plan)) > budget:
         # Announce only a compaction that actually happened. The loop exits by
         # asking compact() to run and being told there is nothing left to fold,
         # so announcing before the attempt reports one compaction too many.
@@ -273,7 +302,7 @@ async def _answer(
             await on_event("compacting", {"turns": len(chat.messages)})
 
     by_name = {t.spec.name: t for t in tools}
-    messages = _build_messages(chat, tools)
+    messages = _build_messages(chat, tools, plan)
 
     # Before any model: is this a request that needs one at all?
     request = preroute.Request(messages=list(messages), tools=bool(tools))

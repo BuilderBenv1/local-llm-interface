@@ -61,6 +61,9 @@ class ClaudeResult:
     cost_usd: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0     # prompt prefix served from Claude's cache
+    cache_write_tokens: int = 0    # prompt prefix written to it
+    reported: bool = False         # the CLI sent its final usage report
     error: str = ""
     tools: list[dict] = field(default_factory=list)
 
@@ -144,11 +147,18 @@ async def send(
                 pass
         detail = stderr.decode("utf-8", "replace").strip().splitlines()
         result.error = detail[-1] if detail else "Claude Code returned nothing."
-    call.close(input_tokens=result.input_tokens or None,
-               output_tokens=result.output_tokens or None,
+    # Tokens are NULL unless the CLI reported them: a run that died before
+    # its usage report did not use zero tokens, it used an unknown number.
+    # input_tokens excludes cached prefix tokens, so without the two cache
+    # columns a resumed session would look almost free to reprice.
+    seen = result.reported
+    call.close(input_tokens=result.input_tokens if seen else None,
+               output_tokens=result.output_tokens if seen else None,
+               cache_read_tokens=result.cache_read_tokens if seen else None,
+               cache_write_tokens=result.cache_write_tokens if seen else None,
                # The CLI's figure: what this turn would cost on the API. On a
                # subscription it is not money spent, and reports say so.
-               cost_usd=result.cost_usd if (result.cost_usd or not result.error) else None,
+               cost_usd=result.cost_usd if seen else None,
                done_reason="error" if result.error else "stop",
                error=result.error)
     return result
@@ -180,7 +190,10 @@ def _absorb(event: dict, result: ClaudeResult, on_text: Callable[[str], None] | 
         result.session_id = event.get("session_id") or result.session_id
         result.cost_usd = float(event.get("total_cost_usd") or 0.0)
         usage: dict[str, Any] = event.get("usage") or {}
+        result.reported = bool(usage)
         result.input_tokens = int(usage.get("input_tokens") or 0)
         result.output_tokens = int(usage.get("output_tokens") or 0)
+        result.cache_read_tokens = int(usage.get("cache_read_input_tokens") or 0)
+        result.cache_write_tokens = int(usage.get("cache_creation_input_tokens") or 0)
         if event.get("is_error"):
             result.error = str(event.get("result") or "Claude Code reported an error.")

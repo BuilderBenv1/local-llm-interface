@@ -40,7 +40,7 @@ COLUMNS = ("id", "created_at", "session_id", "parent_id", "task_type",
            "route_kind", "engine", "model", "tier", "prompt_version",
            "context_strategy", "input_tokens", "output_tokens", "cost_usd",
            "ttft_ms", "total_ms", "outcome", "done_reason", "error",
-           "source_id")
+           "source_id", "cache_read_tokens", "cache_write_tokens")
 
 
 def new_id() -> str:
@@ -140,6 +140,9 @@ class Call:
             "context_strategy": s.context_strategy,
             "outcome": "unknown",
         }
+        unknown = set(overrides) - set(COLUMNS)
+        if unknown:
+            raise TypeError(f"Not ledger columns: {', '.join(sorted(unknown))}")
         self.row.update({k: v for k, v in overrides.items() if v is not None})
         self.closed = False
 
@@ -165,6 +168,9 @@ class Call:
                         if self.first is not None else None),
             "total_ms": round((end - self.started) * 1000, 1),
         })
+        unknown = set(extra) - set(COLUMNS)
+        if unknown:
+            raise TypeError(f"Not ledger columns: {', '.join(sorted(unknown))}")
         self.row.update({k: v for k, v in extra.items() if v is not None})
         if outcome:
             self.row["outcome"] = outcome
@@ -270,11 +276,6 @@ class Writer:
                             f"INSERT OR REPLACE INTO executions ({', '.join(COLUMNS)}) "
                             f"VALUES ({', '.join('?' for _ in COLUMNS)})",
                             tuple(row.get(c) for c in COLUMNS))
-                        extra = {k: v for k, v in row.items() if k not in COLUMNS}
-                        if extra:
-                            sets = ", ".join(f"{k} = ?" for k in extra)
-                            conn.execute(f"UPDATE executions SET {sets} WHERE id = ?",
-                                         (*extra.values(), row["id"]))
                     elif kind == "outcome":
                         _, ids, outcome, at = item
                         marks = ", ".join("?" for _ in ids)

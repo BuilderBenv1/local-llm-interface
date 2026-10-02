@@ -22,6 +22,7 @@ from forge.harness.graph import Node, Workflow
 from forge import ledger
 from forge.llm import Engine, ModelUnavailable, OllamaError, estimate_tokens
 from forge.routing import Decision, NoEligibleEngine, Router, TaskSpec, complexity_of
+from forge.routing.context import ContextPlan, plan as plan_context
 from forge.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
 
 TEMPLATE = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
@@ -261,6 +262,7 @@ class Runner:
                             + node.max_output_tokens + 2048),
             adapters=("ollama",),
             requested_by=f"{self.state.id}/{node.id}",
+            prompt_version=ledger.prompt_hash(definition.prompt) if definition else "",
         )
         decision = self.router.route(task)
         self._decisions[node.id] = decision
@@ -329,13 +331,15 @@ class Runner:
         started = time.time()
         failure_kind = ""
         definition = self.agents.get(node.agent) if node.kind == "agent" else None
+        task_type = (definition.task_type if definition and definition.task_type
+                     else "unknown")
         with ledger.task(
             session_id=self.state.id,
-            task_type=(definition.task_type if definition and definition.task_type
-                       else "unknown"),
+            task_type=task_type,
             tier=str(node.complexity or (definition.effort if definition else "")) or None,
             prompt_version=ledger.prompt_hash(definition.prompt) if definition else None,
-            context_strategy="full") as ledger_task:
+            context_strategy=self._context_for(node, task_type).strategy,
+        ) as ledger_task:
             try:
                 handler = {
                     "agent": self._run_agent,
@@ -367,6 +371,14 @@ class Runner:
         })
         await self._record_outcome(node, started, failure_kind)
         self._save_state()
+
+    def _context_for(self, node: Node, task_type: str) -> ContextPlan:
+        """The routed decision's plan when the router chose this step's
+        engine; otherwise the same config lookup the router would make."""
+        decision = self._decisions.get(node.id)
+        if decision is not None:
+            return decision.context
+        return plan_context(task_type, "ollama", supported=("full", "trimmed"))
 
     async def _record_outcome(self, node: Node, started: float,
                               failure_kind: str) -> None:
@@ -423,6 +435,7 @@ class Runner:
             context_window=self.context_window,
             temperature=definition.temperature,
             choices=node.choices,
+            context=self._context_for(node, definition.task_type or "unknown"),
             on_text=on_text, on_event=on_event,
         )
         self.state.tokens_in += result.prompt_tokens

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
+from forge.routing.context import ContextPlan, plan as plan_context
 from forge.routing.store import EngineRow, RoutingStore
 
 # Named effort tiers, mapped onto the complexity scale the weights understand.
@@ -42,6 +43,8 @@ class TaskSpec:
     adapters: tuple[str, ...] = ()        # transports the call site can execute;
                                           # empty means any
     requested_by: str = ""                # run/node/chat id, for the audit trail
+    prompt_version: str = ""              # hash of the system prompt + template
+    contexts: tuple[str, ...] = ("full", "trimmed")   # strategies the caller can run
 
     def effort(self) -> float:
         return min(1.0, max(0.0, self.complexity))
@@ -55,6 +58,10 @@ class Decision:
     score: float
     task: TaskSpec
     breakdown: dict = field(default_factory=dict)
+    # Not just which engine, but how to call it: what context it carries and
+    # which prompt it runs. Both land in the execution ledger.
+    context: ContextPlan = field(default_factory=ContextPlan)
+    prompt_version: str = ""
 
 
 def complexity_of(value: str | float | None, default: float = 0.5) -> float:
@@ -143,7 +150,10 @@ class Router:
             requested_by=task.requested_by)
         return Decision(decision_id=decision_id, engine_id=best.engine_id,
                         adapter=best.adapter, score=best_score, task=task,
-                        breakdown=breakdown)
+                        breakdown=breakdown,
+                        context=plan_context(task.task_type, best.adapter,
+                                             task.contexts),
+                        prompt_version=task.prompt_version)
 
     def record_outcome(self, decision: Decision, *, ok: bool,
                        quality: float | None = None, failure_kind: str = "",

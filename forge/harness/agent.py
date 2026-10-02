@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable
 
 from forge import ledger, preroute
 from forge.llm import Engine
+from forge.routing.context import ContextPlan
 from forge.tools.base import Tool, ToolContext, ToolResult, parse_args
 
 # Fenced blocks, not JSON tool schemas. Measured across several projects: small
@@ -146,6 +147,17 @@ def strip_tool_calls(text: str) -> str:
     return TOOL_BLOCK.sub("", text).strip()
 
 
+def _visible(messages: list[dict], context: ContextPlan | None) -> list[dict]:
+    """What this turn actually sends. `trimmed` keeps the system prompt, the
+    task, and the last few exchanges of the tool loop; older tool results
+    stay out. Everything else sends the whole loop, as before."""
+    if context is None or context.strategy != "trimmed":
+        return messages
+    head, loop = messages[:2], messages[2:]
+    keep = context.turns * 2
+    return head + (loop[-keep:] if len(loop) > keep else loop)
+
+
 async def run_agent(
     engine: Engine,
     model: str,
@@ -160,6 +172,7 @@ async def run_agent(
     context_window: int = 16384,
     temperature: float = 0.3,
     choices: list[str] | None = None,
+    context: ContextPlan | None = None,
     on_text: Callable[[str], None] | None = None,
     on_event: Callable[[str, dict], Awaitable[None]] | None = None,
 ) -> AgentResult:
@@ -193,7 +206,7 @@ async def run_agent(
             messages.append({"role": "user", "content": NO_TOOLS_LEFT})
 
         completion = await engine.chat(
-            model, messages,
+            model, _visible(messages, context),
             num_ctx=context_window,
             num_predict=max_output_tokens,
             temperature=temperature,
