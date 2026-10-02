@@ -322,7 +322,11 @@ def _money(usd, gbp):
         return "-"
     sign = "-" if usd < 0 else ""
     usd, gbp = abs(usd), (abs(gbp) if gbp is not None else None)
-    return f"{sign}£{gbp:,.2f} (${usd:,.2f})" if gbp is not None else f"{sign}${usd:,.4f}"
+    # Below a pound, pennies hide the figure entirely - show it to 4 places.
+    places = 2 if (gbp if gbp is not None else usd) >= 1 else 4
+    if gbp is not None:
+        return f"{sign}£{gbp:,.{places}f} (${usd:,.{places}f})"
+    return f"{sign}${usd:,.{places}f}"
 
 
 def _pct(v):
@@ -384,9 +388,9 @@ def to_markdown(rep: dict, title: str = "AI cost savings") -> str:
                  "out of answers that received a verdict.")
     excluded = sum(r["unknown_cost_tasks"] + r["no_token_basis_tasks"] for r in rep["rows"])
     if excluded:
-        notes.append(f"- {excluded} tasks were left out because their cost or token count "
-                     f"was not reported, or they were answered without a model and have no "
-                     f"token basis to reprice.")
+        notes.append(f"- {excluded} {'task was' if excluded == 1 else 'tasks were'} left out "
+                     f"because the cost or token count was not reported, or because it was "
+                     f"answered without a model and has no token basis to reprice.")
     if fx:
         notes.append(f"- Converted at £{fx} per US dollar.")
     for r in rep["rows"]:

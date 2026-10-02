@@ -308,10 +308,14 @@ async def _answer(
     request = preroute.Request(messages=list(messages), tools=bool(tools))
     avoided = preroute.decide(request)
     if avoided is not None:
+        # Sent as an event, not through on_text: on_text may be scheduled
+        # for the loop's next tick, and with no model call to wait on, the
+        # turn would end - and the stream close - before the text arrived.
         if on_event:
             await on_event("engine", {"engine": avoided.route_kind,
                                       "model": avoided.label})
-        if on_text:
+            await on_event("text", {"t": avoided.text})
+        elif on_text:
             on_text(avoided.text)
         message = Message("assistant", avoided.text, engine=avoided.route_kind,
                           model=avoided.label)

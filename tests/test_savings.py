@@ -151,7 +151,7 @@ check("markdown leads with the saving", "**Saving:" in md)
 check("and states acceptance right after it", "Answers accepted:" in md.split("|")[0])
 check("estimates are labelled", "(estimate)" in md and "published API rates" in md)
 check("the quality drop is called out", "Acceptance fell against baseline for: coding" in md)
-check("excluded tasks are disclosed", "tasks were left out" in md)
+check("excluded tasks are disclosed", "left out because" in md)
 check("the exchange rate is printed", "£0.8 per US dollar" in md)
 rows_csv = list(csv.reader(io.StringIO(savings.to_csv(rep))))
 head = rows_csv[0]

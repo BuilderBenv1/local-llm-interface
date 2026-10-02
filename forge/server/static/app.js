@@ -840,8 +840,10 @@ async function loadSavings(q) {
   const money = (usd, gbp) => {
     if (usd === null || usd === undefined) return '—';
     const sign = usd < 0 ? '-' : '';
+    // Below a pound, pennies would round a real saving to £0.00.
+    const g = Math.abs(gbp ?? 0);
     return gbp !== null && gbp !== undefined
-      ? `${sign}£${Math.abs(gbp).toFixed(2)}` : `${sign}${usd2(Math.abs(usd))}`;
+      ? `${sign}£${g.toFixed(g >= 1 ? 2 : 4)}` : `${sign}${usd2(Math.abs(usd))}`;
   };
   const usd2 = (v) => v >= 1 ? `$${v.toFixed(2)}` : `$${v.toFixed(4)}`;
   const models = Object.entries(rates.rates || {})

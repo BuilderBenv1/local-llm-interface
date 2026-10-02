@@ -165,6 +165,15 @@ check("recorded as route_kind code, cost 0", row["route_kind"] == "code" and row
 check("handler named in the ledger", row["model"] == "arithmetic")
 m = run(ask(c10, "what is the capital of France?"))
 check("a request it does not claim goes to the model", m.engine == "local")
+events = []
+
+
+async def collect(kind, data):
+    events.append((kind, data))
+
+run(chatmod.send(c10, "12 x 4", engine, [], ctx, model=MODEL, on_event=collect))
+check("an avoided answer is streamed as an ordered text event, not a deferred callback",
+      ("text", {"t": "12*4 = 48"}) in events, str(events))
 own = preroute.Request([{"role": "user", "content": "seventeen times twenty three"}],
                        task_type="arithmetic")
 check("a handler can decline even its own task type", preroute.decide(own) is None)
