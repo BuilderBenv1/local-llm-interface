@@ -82,6 +82,8 @@ def load_agents() -> tuple[dict[str, AgentDef], list[str]]:
                 temperature=float(data.get("temperature", 0.3)),
                 description=str(data.get("description") or ""),
                 default_tools=list(data.get("tools") or []),
+                task_type=str(data.get("task_type") or ""),
+                effort=str(data.get("effort") or ""),
             )
         except Exception as e:                                  # noqa: BLE001
             problems.append(f"{path.name}: {e}")
@@ -100,6 +102,10 @@ def save_agent(name: str, data: dict) -> Path:
     ]
     if data.get("model"):
         lines.append(f"model: {data['model']}")
+    if data.get("task_type"):
+        lines.append(f"task_type: {data['task_type']}")
+    if data.get("effort"):
+        lines.append(f"effort: {data['effort']}")
     if tools:
         lines.append("tools: [" + ", ".join(tools) + "]")
     lines += ["prompt: |"]

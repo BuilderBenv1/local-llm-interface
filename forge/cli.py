@@ -69,7 +69,19 @@ async def cmd_run(args: argparse.Namespace) -> int:
     if not await engine.available():
         print(f"{RED}Ollama is not running.{RESET} Start it and try again.")
         return 1
-    model = await pick_model(engine, args.model)
+
+    router = None
+    if args.model == "auto":
+        # Route per step from the capability store instead of one model for
+        # the whole run. Seeded first so the store reflects this machine now.
+        from forge.routing import Router, RoutingStore
+        from forge.routing import seed as routing_seed
+        store = RoutingStore()
+        await routing_seed.sync(store, engine)
+        router = Router(store)
+        model = ""
+    else:
+        model = await pick_model(engine, args.model)
 
     run_id = new_run_id()
     run_dir = RUNS / run_id
@@ -77,13 +89,14 @@ async def cmd_run(args: argparse.Namespace) -> int:
 
     print()
     print(f"{BOLD}{wf.name}{RESET}")
-    print(f"{DIM}model {model}  ·  workspace {workspace}{RESET}")
+    shown = model or "chosen per step by the capability router"
+    print(f"{DIM}model {shown}  ·  workspace {workspace}{RESET}")
     print()
 
     runner = Runner(wf, engine=engine, tools=build_registry(workspace),
                     workspace=workspace, run_dir=run_dir,
                     default_model=model, context_window=args.context,
-                    inputs=inputs)
+                    inputs=inputs, router=router)
 
     queue = runner.log.subscribe()
     printer = asyncio.create_task(_print_events(queue))
@@ -188,6 +201,196 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+async def cmd_routing(args: argparse.Namespace) -> int:
+    """Seed, inspect and interrogate the capability router."""
+    from forge.routing import (NoEligibleEngine, Router, RoutingStore,
+                               TaskSpec, complexity_of)
+    from forge.routing import seed as routing_seed
+
+    store = RoutingStore(args.db) if args.db else RoutingStore()
+
+    if args.action == "seed":
+        engine = Engine()
+        try:
+            result = await routing_seed.sync(store, engine)
+        finally:
+            await engine.aclose()
+        for name in result["registered"]:
+            print(f"  {GREEN}✓{RESET} {name}")
+        for name in result["disabled"]:
+            print(f"  {DIM}✗ {name} (unreachable, disabled){RESET}")
+        if not result["registered"]:
+            print(f"{YELLOW}Nothing reachable. Is Ollama running, or a CLI "
+                  f"installed?{RESET}")
+        return 0
+
+    if args.action == "engines":
+        rows = store.engines()
+        if not rows:
+            print(f"{DIM}No engines registered. Run: forge routing seed{RESET}")
+            return 0
+        for r in rows:
+            mark = {"enabled": GREEN + "●", "disabled": YELLOW + "●",
+                    "deprecated": DIM + "●"}[r.status] + RESET
+            print(f"  {mark} {BOLD}{r.engine_id}{RESET}  "
+                  f"{DIM}{r.adapter} · ctx {r.context_window:,} · {r.status}"
+                  f"{' → ' + r.replaced_by if r.replaced_by else ''}{RESET}")
+        return 0
+
+    if args.action == "explain":
+        router = Router(store)
+        task = TaskSpec(task_type=args.task_type,
+                        complexity=complexity_of(args.complexity),
+                        context_tokens=args.context,
+                        requested_by="cli-explain")
+        try:
+            decision = router.route(task)
+        except NoEligibleEngine as e:
+            print(f"{RED}{e}{RESET}")
+            return 1
+        print(f"\n{BOLD}→ {decision.engine_id}{RESET}  "
+              f"{DIM}score {decision.score:.4f} · decision logged as "
+              f"{decision.decision_id}{RESET}\n")
+        print(f"{DIM}weights at complexity {task.effort():.2f}:{RESET} " +
+              ", ".join(f"{k}={v:.2f}"
+                        for k, v in decision.breakdown["weights"].items()))
+        for c in decision.breakdown["candidates"]:
+            sig = ", ".join(f"{k}={v}" for k, v in c["signals"].items())
+            print(f"  {c['score']:.4f}  {c['engine_id']}  {DIM}{sig}{RESET}")
+        for e in decision.breakdown["excluded"]:
+            print(f"  {DIM}excluded  {e['engine_id']}: {e['reason']}{RESET}")
+        return 0
+
+    if args.action == "failures":
+        modes = store.failure_modes()
+        if not modes:
+            print(f"{DIM}No failures recorded yet.{RESET}")
+            return 0
+        for m in modes:
+            print(f"  {m['occurrences']:>4}× {BOLD}{m['engine_id']}{RESET} "
+                  f"{DIM}{m['task_type']} · {m['failure_kind'] or '?'} · "
+                  f"last {m['last_seen']}{RESET}")
+        return 0
+
+    # ------------------------------------------- capability-gap discovery --
+    from forge.routing import discovery
+
+    if args.action == "gaps":
+        rows = store.gaps()
+        if not rows:
+            print(f"{DIM}No capability gaps recorded.{RESET}")
+            return 0
+        unscanned = set(store.unscanned_gap_task_types())
+        for g in rows:
+            flag = f" {YELLOW}unscanned{RESET}" if g["task_type"] in unscanned \
+                else ""
+            print(f"  {BOLD}{g['task_type']}{RESET} {DIM}{g['reason']} · "
+                  f"complexity {g['complexity']:.2f} · {g['created_at']}"
+                  f"{RESET}{flag}")
+        if unscanned:
+            print(f"\n{DIM}forge routing discover --task-type <t> scans for "
+                  f"candidates.{RESET}")
+        return 0
+
+    if args.action == "discover":
+        summary = await discovery.scan(store, args.task_type, limit=args.limit)
+        if summary.get("error"):
+            print(f"{RED}{summary['error']}{RESET}")
+            return 1
+        print(f"{DIM}budget {summary['budget_gb']}GB · "
+              f"{summary['rejected']} rejected{RESET}")
+        for c in summary["candidates"]:
+            print(f"  {c['rank_score']:.3f}  {BOLD}{c['repo_id']}{RESET} "
+                  f"{DIM}{c['format']}/{c['pick']} · {c['size_gb']}GB · "
+                  f"{c['license']} · id {c['candidate_id']}{RESET}")
+        if summary["candidates"]:
+            print(f"\n{DIM}forge routing stage --candidate <id> downloads one "
+                  f"into staging.{RESET}")
+        else:
+            print(f"{YELLOW}Nothing passed the filters. "
+                  f"'forge routing rejections --task-type {args.task_type}' "
+                  f"shows why.{RESET}")
+        return 0
+
+    if args.action == "rejections":
+        for c in store.candidates(task_type=args.task_type or None,
+                                  status="rejected", limit=30):
+            print(f"  {c['repo_id']}  {DIM}{c['reject_reason']}{RESET}")
+        return 0
+
+    if args.action == "stage":
+        row = await discovery.stage(store, args.candidate)
+        print(f"{GREEN}staged{RESET} {row['repo_id']} as {row['ollama_tag']} "
+              f"({row['size_gb']}GB)")
+        print(f"{DIM}forge routing bench --staged {row['staged_id']} "
+              f"benchmarks it against the active baseline.{RESET}")
+        return 0
+
+    if args.action == "bench":
+        engine = Engine()
+        try:
+            if not await engine.available():
+                print(f"{RED}Ollama is not running.{RESET}")
+                return 1
+            result = await discovery.evaluate_staged(store, args.staged,
+                                                     engine.chat)
+            pid = discovery.propose(store, args.staged,
+                                    staged_score=result["staged_score"],
+                                    baseline_engine_id=result["baseline_engine_id"],
+                                    baseline_score=result["baseline_score"])
+        finally:
+            await engine.aclose()
+        base = (f"{result['baseline_score']} ({result['baseline_engine_id']})"
+                if result["baseline_score"] is not None else "none - open gap")
+        print(f"staged {result['staged_score']}  vs  baseline {base}")
+        if pid:
+            print(f"{GREEN}Proposal {pid} is open.{RESET} "
+                  f"{DIM}forge routing approve --proposal {pid}{RESET}")
+        else:
+            print(f"{YELLOW}Did not clear the bar; staged model marked "
+                  f"rejected.{RESET}")
+        return 0
+
+    if args.action == "proposals":
+        rows = store.proposals("open")
+        if not rows:
+            print(f"{DIM}No open proposals.{RESET}")
+            return 0
+        for p in rows:
+            staged_row = store.staged_one(p["staged_id"]) or {}
+            base = (f"{p['baseline_score']:.3f} ({p['baseline_engine_id']})"
+                    if p["baseline_score"] is not None else "no active baseline")
+            print(f"  {BOLD}{staged_row.get('repo_id', '?')}{RESET}  "
+                  f"{p['task_type']} · staged {p['staged_score']:.3f} vs "
+                  f"{base} · Δ{p['delta']:+.3f}\n"
+                  f"    {DIM}{p['license']} · {p['size_gb']}GB · "
+                  f"id {p['proposal_id']}{RESET}")
+        print(f"\n{DIM}forge routing approve|decline --proposal <id>{RESET}")
+        return 0
+
+    if args.action == "approve":
+        engine = Engine()
+        try:
+            final = await discovery.approve(store, args.proposal, engine)
+        finally:
+            await engine.aclose()
+        print(f"{GREEN}Promoted.{RESET} '{final}' is now an active engine "
+              f"and will be routed to on merit.")
+        return 0
+
+    if args.action == "decline":
+        discovery.decline(store, args.proposal, args.note)
+        print("Declined. The staged model is marked rejected; "
+              "'forge routing discard --staged <id>' frees its disk.")
+        return 0
+
+    if args.action == "discard":
+        await discovery.discard(store, args.staged)
+        print("Discarded: staged tag and files removed.")
+        return 0
+    return 1
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
         wf = load(args.workflow)
@@ -215,6 +418,26 @@ def main(argv: list[str] | None = None) -> int:
     v = sub.add_parser("validate", help="Check a workflow file for problems.")
     v.add_argument("workflow")
 
+    rt = sub.add_parser("routing",
+                        help="Capability routing: seed engines, inspect, "
+                             "explain, and gap-driven discovery.")
+    rt.add_argument("action", choices=[
+        "seed", "engines", "explain", "failures",
+        "gaps", "discover", "rejections", "stage", "bench",
+        "proposals", "approve", "decline", "discard"])
+    rt.add_argument("--task-type", default="general")
+    rt.add_argument("--complexity", default="medium",
+                    help="low, medium, high, or a number 0..1")
+    rt.add_argument("--context", type=int, default=4096,
+                    help="tokens of context the task needs")
+    rt.add_argument("--limit", type=int, default=30,
+                    help="repos per search term a discovery scan considers")
+    rt.add_argument("--candidate", default="", help="candidate id to stage")
+    rt.add_argument("--staged", default="", help="staged model id")
+    rt.add_argument("--proposal", default="", help="proposal id to decide")
+    rt.add_argument("--note", default="", help="reviewer note on a decision")
+    rt.add_argument("--db", default="", help="alternate routing database path")
+
     args = parser.parse_args(argv)
     if args.command == "run":
         return asyncio.run(cmd_run(args))
@@ -224,6 +447,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_list(args)
     if args.command == "validate":
         return cmd_validate(args)
+    if args.command == "routing":
+        return asyncio.run(cmd_routing(args))
     return 1
 
 

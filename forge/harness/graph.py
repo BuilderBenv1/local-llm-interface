@@ -34,6 +34,8 @@ class Node:
     max_tool_calls: int = 8
     min_tool_calls: int = 0
     max_output_tokens: int = 2048
+    complexity: Any = ""                  # routing hint: low|medium|high or 0..1;
+                                          # overrides the agent's declared effort
     # tool nodes
     tool: str = ""
     args: dict[str, Any] = field(default_factory=dict)

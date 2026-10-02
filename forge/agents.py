@@ -22,6 +22,11 @@ class AgentDef:
     temperature: float = 0.3
     description: str = ""
     default_tools: list[str] = field(default_factory=list)
+    # Routing hints, consumed by forge.routing when no model is pinned.
+    # task_type must name a row in the task_types table; effort is a named
+    # tier (low | medium | high) a node's own `complexity` can override.
+    task_type: str = ""
+    effort: str = ""
 
 
 BUILDER = """You build working software.
@@ -69,22 +74,28 @@ def builtin_agents() -> dict[str, AgentDef]:
             "builder", BUILDER, temperature=0.2,
             description="Writes and fixes code, runs tests.",
             default_tools=["read_file", "write_file", "edit_file",
-                           "list_files", "run_command"]),
+                           "list_files", "run_command"],
+            task_type="coding", effort="high"),
         "researcher": AgentDef(
             "researcher", RESEARCHER, temperature=0.3,
             description="Finds information using tools and reports it.",
-            default_tools=["http_request", "read_file", "list_files"]),
+            default_tools=["http_request", "read_file", "list_files"],
+            task_type="tool_calling", effort="medium"),
         "planner": AgentDef(
             "planner", PLANNER, temperature=0.5,
-            description="Turns a goal into concrete steps."),
+            description="Turns a goal into concrete steps.",
+            task_type="reasoning", effort="medium"),
         "reviewer": AgentDef(
             "reviewer", REVIEWER, temperature=0.1,
             description="Checks work against the requirement.",
-            default_tools=["read_file", "list_files", "run_command"]),
+            default_tools=["read_file", "list_files", "run_command"],
+            task_type="reasoning", effort="high"),
         "writer": AgentDef(
             "writer", WRITER, temperature=0.6,
-            description="Writes prose to a given structure."),
+            description="Writes prose to a given structure.",
+            task_type="writing", effort="low"),
         "summariser": AgentDef(
             "summariser", SUMMARISER, temperature=0.2,
-            description="Compresses text, keeping what matters."),
+            description="Compresses text, keeping what matters.",
+            task_type="summarisation", effort="low"),
     }
