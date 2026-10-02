@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from forge import chat as chatmod
@@ -21,7 +21,7 @@ from forge import claude_code
 from forge import kimi as kimimod
 from forge import discover, hub, profile as profiles, pull
 from forge import ledger, library
-from forge.ledger import db as ledger_db, reports
+from forge.ledger import db as ledger_db, reports, savings
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
 from forge.llm import Engine
@@ -789,6 +789,51 @@ def create_app() -> FastAPI:
         grouped by task type or by route over a date range (default 30 days)."""
         return await _ledger_read(lambda db: reports.summary(
             db, start or None, end or None, by=by, task_type=task_type or None))
+
+    # ----------------------------------------------------------- savings --
+    @app.get("/api/ledger/baselines")
+    async def ledger_baselines(all: bool = False) -> list[dict]:
+        def read(db):
+            out = savings.baselines(db, include_retired=all)
+            for b in out:
+                b["describe"] = savings.describe(b)
+            return out
+        return await _ledger_read(read)
+
+    @app.post("/api/ledger/baselines")
+    async def ledger_pin(payload: dict) -> dict:
+        return await _ledger_read(lambda db: savings.pin(
+            db, task_type=str(payload.get("task_type") or ""),
+            kind=str(payload.get("kind") or ""), model=str(payload.get("model") or ""),
+            period_start=str(payload.get("period_start") or ""),
+            period_end=str(payload.get("period_end") or ""),
+            note=str(payload.get("note") or "")))
+
+    @app.delete("/api/ledger/baselines/{task_type}")
+    async def ledger_unpin(task_type: str) -> dict:
+        await _ledger_read(lambda db: savings.unpin(db, task_type))
+        return {"ok": True}
+
+    @app.get("/api/ledger/rates")
+    async def ledger_rates() -> dict:
+        return {"as_of": savings.rates_as_of(), "rates": savings.rate_card()}
+
+    @app.get("/api/ledger/savings")
+    async def ledger_savings(start: str = "", end: str = "", task_types: str = "",
+                             format: str = "json"):
+        """The savings report. format=csv or md downloads it; json feeds the UI.
+        Every saving carries the acceptance rate it was achieved at."""
+        types = [t.strip() for t in task_types.split(",") if t.strip()] or None
+        rep = await _ledger_read(lambda db: savings.report(db, start or None,
+                                                           end or None, types))
+        name = f"forge-savings-{rep['start']}-to-{rep['end']}"
+        if format == "csv":
+            return Response(savings.to_csv(rep), media_type="text/csv",
+                            headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
+        if format == "md":
+            return Response(savings.to_markdown(rep), media_type="text/markdown",
+                            headers={"Content-Disposition": f'attachment; filename="{name}.md"'})
+        return rep
 
     @app.get("/api/usage")
     async def usage() -> dict:

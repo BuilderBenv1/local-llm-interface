@@ -28,6 +28,17 @@ DEFAULTS: dict[str, Any] = {
     "context": {
         "task_types": {},
     },
+    # Savings reports. Costs are recorded in USD; a report shows GBP only
+    # when you set the rate you want used - it is printed on every report.
+    "savings": {
+        "gbp_per_usd": None,
+        # Flag a task type whose acceptance rate fell by more than this many
+        # points against its baseline, so a cheaper-but-worse change shows.
+        "acceptance_drop_warning": 0.05,
+    },
+    # Extra or overriding rate-card rows, USD per million tokens:
+    #   {"kimi:k3": {"input": 0.6, "output": 2.5, "cache_read": 0.15, "cache_write": 0.6}}
+    "rates": {},
     # The no-model route: cache, then code, then a classifier, before any
     # engine is chosen. The stage is on, but every route in it is opt-in, so
     # with these defaults nothing is answered without a model.

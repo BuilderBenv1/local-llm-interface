@@ -818,7 +818,111 @@ async function loadCosts() {
 
   $('clist').innerHTML = tiles
     + (notes.length ? `<p class="cnote">${esc(notes.join(' · '))}</p>` : '')
-    + table + recentTable;
+    + table + '<div id="savings"></div>' + recentTable;
+  C.taskTypes = d.groups.map((g) => g.key);
+  if (C.by !== 'task_type') {
+    const byType = await api(`/api/ledger/summary?${q}&by=task_type`).catch(() => null);
+    if (byType) C.taskTypes = byType.groups.map((g) => g.key);
+  }
+  loadSavings(q);
+}
+
+// Savings against a pinned baseline. A saving is never shown without the
+// acceptance rate it was achieved at, side by side.
+async function loadSavings(q) {
+  const [rep, bases, rates] = await Promise.all([
+    api(`/api/ledger/savings?${q}`).catch((e) => ({ error: e.message })),
+    api('/api/ledger/baselines').catch(() => []),
+    C.rates ? Promise.resolve(C.rates) : api('/api/ledger/rates').catch(() => ({ rates: {} })),
+  ]);
+  C.rates = rates;
+  const fx = rep.currency && rep.currency.gbp_per_usd;
+  const money = (usd, gbp) => {
+    if (usd === null || usd === undefined) return '—';
+    const sign = usd < 0 ? '-' : '';
+    return gbp !== null && gbp !== undefined
+      ? `${sign}£${Math.abs(gbp).toFixed(2)}` : `${sign}${usd2(Math.abs(usd))}`;
+  };
+  const usd2 = (v) => v >= 1 ? `$${v.toFixed(2)}` : `$${v.toFixed(4)}`;
+  const models = Object.entries(rates.rates || {})
+    .filter(([k]) => !k.startsWith('claude-'))
+    .map(([k, r]) => `<option value="${esc(k)}">${esc(r.label || k)}</option>`).join('');
+  const types = [...new Set([...(C.taskTypes || []), ...bases.map((b) => b.task_type)])];
+
+  const chips = bases.map((b) => `<span class="chip">${esc(b.task_type)}<b>${esc(b.describe)}</b>
+    <button data-unpin="${esc(b.task_type)}" title="Retire this baseline">×</button></span>`).join('')
+    || '<span class="msg">No baselines pinned. A saving needs something to be measured against.</span>';
+
+  const form = `<div class="pinrow">
+    <span class="sign">Pin baseline</span>
+    <input type="text" id="bType" list="bTypes" placeholder="task type">
+    <datalist id="bTypes">${types.map((t) => `<option value="${esc(t)}">`).join('')}</datalist>
+    <select id="bKind"><option value="model">every task on a model</option>
+      <option value="period">measured over a period</option></select>
+    <select id="bModel">${models}</select>
+    <input type="date" id="bFrom" hidden><input type="date" id="bTo" hidden>
+    <button class="btn btn-sm" id="bPin">Pin</button>
+    <span class="msg" id="bMsg"></span></div>`;
+
+  let body = '';
+  if (rep.error) {
+    body = `<p class="msg bad">${esc(rep.error)}</p>`;
+  } else {
+    // Saving and acceptance lead, side by side, so neither can scroll out of
+    // view without the other.
+    const rows = rep.rows.filter((r) => r.baseline).map((r) => `<tr>
+      <td>${esc(r.task_type)}${r.quality_warning ? ' ⚠' : ''}
+        <small style="display:block;color:var(--dim)">${esc(r.baseline)}${r.estimate ? ' · estimate' : ''}</small></td>
+      <td class="lead">${money(r.saving_usd, r.saving_gbp)}</td>
+      <td>${r.saving_pct === null ? '—' : pct(r.saving_pct)}</td>
+      <td class="${r.quality_warning ? 'warn' : ''}">${pct(r.actual_acceptance)}</td>
+      <td${na(r.baseline_acceptance)}>${r.baseline_acceptance === null ? 'not measured' : pct(r.baseline_acceptance)}</td>
+      <td${na(r.actual_cost_per_task)}>${r.actual_cost_per_task === null ? '—' : usd(r.actual_cost_per_task)}</td>
+      <td${na(r.baseline_cost_per_task)}>${r.baseline_cost_per_task === null ? '—' : usd(r.baseline_cost_per_task)}</td>
+      <td>${r.compared_tasks}</td></tr>`).join('');
+    const t = rep.totals;
+    const total = t.compared_tasks ? `<tr>
+      <td><b>Total</b></td>
+      <td class="lead">${money(t.saving_usd, t.saving_gbp)}</td><td>${t.saving_pct === null ? '—' : pct(t.saving_pct)}</td>
+      <td>${pct(t.actual_acceptance)}</td><td>${t.baseline_acceptance === null ? 'not measured' : pct(t.baseline_acceptance)}</td>
+      <td></td><td></td><td>${t.compared_tasks}</td></tr>` : '';
+    const notes = [rep.currency.note];
+    if (t.includes_estimates) notes.push(`estimates reprice the same tokens at list rates as of ${rep.rates_as_of}`);
+    if (t.quality_warnings.length) notes.push(`⚠ acceptance fell for: ${t.quality_warnings.join(', ')}`);
+    body = rows ? `<div class="cwrap"><table class="ctab"><thead><tr>
+        <th>Task type · baseline</th><th>Saving</th><th>Saving %</th>
+        <th>Accepted now</th><th>Accepted at baseline</th>
+        <th>Cost / task now</th><th>Baseline / task</th><th>Compared</th></tr></thead>
+        <tbody>${rows}${total}</tbody></table></div>
+        <p class="cnote" style="margin-top:-12px">${esc(notes.join(' · '))}</p>
+        <div class="exports"><span class="sign">Export</span>
+          <a class="btn btn-sm" href="/api/ledger/savings?${q}&format=csv">CSV</a>
+          <a class="btn btn-sm" href="/api/ledger/savings?${q}&format=md">Client summary (Markdown)</a></div>`
+      : '<p class="msg">Pin a baseline for a task type to see savings.</p>';
+  }
+  const box = $('savings');
+  if (!box) return;
+  box.innerHTML = `<h3 class="ch">Savings</h3><div class="blist">${chips}</div>${form}${body}`;
+
+  $('bKind').onchange = () => {
+    const period = $('bKind').value === 'period';
+    $('bModel').hidden = period; $('bFrom').hidden = !period; $('bTo').hidden = !period;
+  };
+  $('bPin').onclick = async () => {
+    try {
+      await api('/api/ledger/baselines', json({
+        task_type: $('bType').value.trim(), kind: $('bKind').value, model: $('bModel').value,
+        period_start: $('bFrom').value, period_end: $('bTo').value,
+      }));
+      loadSavings(q);
+    } catch (e) { $('bMsg').textContent = e.message; $('bMsg').className = 'msg bad'; }
+  };
+  box.querySelectorAll('[data-unpin]').forEach((b) => {
+    b.onclick = async () => {
+      await api(`/api/ledger/baselines/${encodeURIComponent(b.dataset.unpin)}`, { method: 'DELETE' });
+      loadSavings(q);
+    };
+  });
 }
 
 // ─── models ────────────────────────────────────────────────────────────────
