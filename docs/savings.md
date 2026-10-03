@@ -56,7 +56,12 @@ printed on every report. Nothing is converted until you set it:
 Rates live in `forge/ledger/rates.json` (Anthropic list prices as of
 2026-09-25, keyed by the Claude Code aliases the ledger records). Add or
 override rows, for example for Kimi, under `"rates"` in
-`~/.forge/config.json`.
+`~/.forge/config.json`. Once the card is older than
+`savings.rates_max_age_days` (60 by default), every report containing an
+estimate carries a warning in the UI and in the client summary.
+
+"Accepted" in these reports is a coarse signal: the person moved on without
+regenerating. It is not a quality judgement, and the client summary says so.
 
 ## Exports
 

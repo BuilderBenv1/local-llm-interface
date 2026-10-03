@@ -51,6 +51,17 @@ def rates_as_of() -> str:
     return json.loads(RATES_FILE.read_text(encoding="utf-8")).get("as_of", "")
 
 
+def rates_age(today: date | None = None) -> dict:
+    """How old the rate card is, and whether that is too old to trust."""
+    limit = int(config.get("savings.rates_max_age_days", 60) or 60)
+    try:
+        age = ((today or datetime.now(timezone.utc).date())
+               - date.fromisoformat(rates_as_of())).days
+    except ValueError:
+        return {"as_of": rates_as_of(), "age_days": None, "max_age_days": limit, "stale": True}
+    return {"as_of": rates_as_of(), "age_days": age, "max_age_days": limit, "stale": age > limit}
+
+
 def model_key(model: str) -> str:
     """'claude:opus' -> 'opus'. The ledger records Claude models by the alias
     the CLI was given, so baselines are matched the same way."""
@@ -269,6 +280,7 @@ def report(db: sqlite3.Connection, start: str | None = None, end: str | None = N
                      "note": ("GBP at the configured rate" if fx else
                               "GBP not shown: set savings.gbp_per_usd in ~/.forge/config.json")},
         "rates_as_of": rates_as_of(),
+        "rates_age": rates_age(),
         "rows": rows,
         "totals": {
             "compared_tasks": sum(r["compared_tasks"] for r in done),
@@ -279,6 +291,7 @@ def report(db: sqlite3.Connection, start: str | None = None, end: str | None = N
             "actual_acceptance": acc, "actual_judged": acc_n,
             "baseline_acceptance": b_acc, "baseline_judged": b_acc_n,
             "includes_estimates": any(r["estimate"] for r in done),
+            "stale_rates": any(r["estimate"] for r in done) and rates_age()["stale"],
             "quality_warnings": [r["task_type"] for r in rows if r["quality_warning"]],
         },
     }
@@ -355,6 +368,12 @@ def to_markdown(rep: dict, title: str = "AI cost savings") -> str:
              f"to have held quality."),
             "",
         ]
+        if t.get("stale_rates"):
+            age = rep["rates_age"]
+            old = f" ({age['age_days']} days old)" if age["age_days"] is not None else ""
+            lines += [f"> The price list behind the estimates is from {age['as_of']}{old}. "
+                      f"Prices may have changed since; recheck forge/ledger/rates.json "
+                      f"before relying on these figures.", ""]
         if t["quality_warnings"]:
             lines += [f"> Acceptance fell against baseline for: "
                       f"{', '.join(t['quality_warnings'])}. Those savings came with "
@@ -384,8 +403,9 @@ def to_markdown(rep: dict, title: str = "AI cost savings") -> str:
                      f"model would not have used exactly the same number of tokens.")
     notes.append("- Costs for Claude are the API-equivalent figures reported by Claude Code. "
                  "Local models are counted at zero marginal cost.")
-    notes.append("- \"Accepted\" means the answer was used without being regenerated, "
-                 "out of answers that received a verdict.")
+    notes.append("- \"Accepted\" is a coarse signal: the person moved on without asking "
+                 "for the answer again. It is not a judgement that the answer was good, "
+                 "and should not be read as a quality score.")
     excluded = sum(r["unknown_cost_tasks"] + r["no_token_basis_tasks"] for r in rep["rows"])
     if excluded:
         notes.append(f"- {excluded} {'task was' if excluded == 1 else 'tasks were'} left out "

@@ -175,5 +175,21 @@ rep3 = savings.report(db, "2026-09-01", "2026-09-30")
 check("GBP is not invented", rep3["totals"]["saving_gbp"] is None
       and "set savings.gbp_per_usd" in rep3["currency"]["note"])
 
+print("\nrate card age")
+from datetime import date  # noqa: E402
+fresh = savings.rates_age(date.fromisoformat(savings.rates_as_of()))
+check("a fresh rate card is not stale", fresh["stale"] is False and fresh["age_days"] == 0)
+old = savings.rates_age(date(2027, 1, 1))
+check("past the limit it is stale", old["stale"] is True and old["age_days"] > 60)
+real_age = savings.rates_age
+savings.rates_age = lambda today=None: real_age(date(2027, 1, 1))
+rep4 = savings.report(db, "2026-09-01", "2026-09-30")
+md4 = savings.to_markdown(rep4)
+savings.rates_age = real_age
+check("a stale card is flagged on reports with estimates", rep4["totals"]["stale_rates"] is True)
+check("and the client summary says so", "Prices may have changed since" in md4)
+check("acceptance is described as a coarse signal, not quality",
+      "not a judgement that the answer was good" in md4)
+
 print("\nOK" if not fails else f"\n{len(fails)} FAILURES: {fails}")
 sys.exit(1 if fails else 0)

@@ -308,8 +308,9 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
 .card .why{color:var(--lo)}
 .card .foot{display:flex;align-items:center;gap:10px;margin-top:8px;
             font-family:var(--mono);font-size:10.5px;color:var(--dim)}
-.bar{flex:1;height:3px;background:var(--well);max-width:190px}
-.bar i{display:block;height:100%;background:var(--amber);width:0}
+/* not .bar: that is the footer's class, and this rule used to squash it */
+.pbar{flex:1;height:3px;background:var(--well);max-width:190px}
+.pbar i{display:block;height:100%;background:var(--amber);width:0}
 
 /* ── costs ──────────────────────────────────────────────────────────────
    Cost per task is the headline: what one piece of work cost, end to end,

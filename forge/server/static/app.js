@@ -890,6 +890,7 @@ async function loadSavings(q) {
       <td></td><td></td><td>${t.compared_tasks}</td></tr>` : '';
     const notes = [rep.currency.note];
     if (t.includes_estimates) notes.push(`estimates reprice the same tokens at list rates as of ${rep.rates_as_of}`);
+    if (t.stale_rates) notes.push(`⚠ that price list is ${rep.rates_age.age_days} days old — recheck forge/ledger/rates.json`);
     if (t.quality_warnings.length) notes.push(`⚠ acceptance fell for: ${t.quality_warnings.join(', ')}`);
     body = rows ? `<div class="cwrap"><table class="ctab"><thead><tr>
         <th>Task type · baseline</th><th>Saving</th><th>Saving %</th>
@@ -975,7 +976,7 @@ function renderModels_() {
         <span>${esc(m.params || '?')}</span>
         <span>${pick ? `${esc(pick.label)} · ${pick.size_gb}GB` : 'no fit'}</span>
         <span>${(m.downloads || 0).toLocaleString()} pulls</span>
-        <span class="bar"><i></i></span>
+        <span class="pbar"><i></i></span>
         ${pick && fit !== 'installed'
           ? `<button class="btn btn-sm" data-pull="${esc(pick.pull)}">Install</button>`
           : ''}
@@ -994,7 +995,7 @@ function renderModels_() {
 
 async function installModel(name, btn) {
   const card = btn.closest('.card');
-  const bar = card.querySelector('.bar i');
+  const bar = card.querySelector('.pbar i');
   btn.disabled = true; btn.textContent = 'Pulling';
   try {
     const r = await fetch('/api/models/pull', json({ name }));

@@ -35,6 +35,9 @@ DEFAULTS: dict[str, Any] = {
         # Flag a task type whose acceptance rate fell by more than this many
         # points against its baseline, so a cheaper-but-worse change shows.
         "acceptance_drop_warning": 0.05,
+        # Warn on any estimate once forge/ledger/rates.json is older than
+        # this: list prices change, and a stale card misprices a baseline.
+        "rates_max_age_days": 60,
     },
     # Extra or overriding rate-card rows, USD per million tokens:
     #   {"kimi:k3": {"input": 0.6, "output": 2.5, "cache_read": 0.15, "cache_write": 0.6}}
