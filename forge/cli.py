@@ -178,6 +178,9 @@ async def cmd_check(args: argparse.Namespace) -> int:
     print(f"\n{BOLD}Agents{RESET}")
     for name, a in load_agents()[0].items():
         print(f"  {name:<12} {DIM}{a.description}{RESET}")
+    from forge import skills as skill_lib
+    print(f"\n{BOLD}Skills{RESET}")
+    print("  " + (", ".join(sorted(skill_lib.load_skills()[0])) or f"{DIM}none{RESET}"))
     from forge.tools.registry import build_registry as _b
     print(f"\n{BOLD}Tools{RESET}")
     print("  " + ", ".join(_b(Path(".")).names()))
@@ -397,7 +400,53 @@ def cmd_validate(args: argparse.Namespace) -> int:
     except WorkflowError as e:
         print(f"{RED}✗{RESET} {e}")
         return 1
+    # A workflow that names a skill which is not installed would only fail
+    # when that step is reached - possibly an hour in.
+    from forge import skills as skill_lib
+    installed = skill_lib.load_skills()[0]
+    agents = load_agents()[0]
+    for n in wf.nodes:
+        wanted = [*(agents[n.agent].skills if n.agent in agents else []), *n.skills]
+        try:
+            skill_lib.resolve(wanted, installed)
+        except skill_lib.SkillError as e:
+            print(f"{RED}✗{RESET} Node '{n.id}': {e}")
+            return 1
     print(f"{GREEN}✓{RESET} {wf.name}: {len(wf.nodes)} nodes, no problems found.")
+    return 0
+
+
+def cmd_skills(args: argparse.Namespace) -> int:
+    from forge import skills as skill_lib
+    if args.action == "add":
+        if not args.source:
+            print(f"{RED}Say what to add:{RESET} a folder, or a GitHub path like "
+                  f"anthropics/skills/skills/mcp-builder")
+            return 1
+        try:
+            skill = skill_lib.install(args.source)
+        except skill_lib.SkillError as e:
+            print(f"{RED}✗{RESET} {e}")
+            return 1
+        print(f"{GREEN}✓{RESET} Installed {BOLD}{skill.name}{RESET} to {skill.path} "
+              f"{DIM}(~{skill.tokens:,} tokens, {len(skill.files)} bundled files){RESET}")
+        if skill.license:
+            print(f"{DIM}  licence: {skill.license}{RESET}")
+        return 0
+
+    skills, problems = skill_lib.load_skills()
+    print()
+    if not skills and not problems:
+        print(f"{DIM}No skills installed. Put one in ./skills/<name>/SKILL.md, "
+              f"or run: forge skills add <source>{RESET}")
+    for name, s in sorted(skills.items()):
+        short = s.description if len(s.description) <= 96 else s.description[:93] + "..."
+        print(f"  {BOLD}{name}{RESET}  {DIM}~{s.tokens:,} tokens · "
+              f"{len(s.files)} files · {s.path}{RESET}")
+        print(f"    {DIM}{short}{RESET}")
+    for line in problems:
+        print(f"  {RED}broken{RESET}  {DIM}{line}{RESET}")
+    print()
     return 0
 
 
@@ -417,6 +466,11 @@ def main(argv: list[str] | None = None) -> int:
 
     v = sub.add_parser("validate", help="Check a workflow file for problems.")
     v.add_argument("workflow")
+
+    sk = sub.add_parser("skills", help="List installed Agent Skills, or add one.")
+    sk.add_argument("action", nargs="?", default="list", choices=["list", "add"])
+    sk.add_argument("source", nargs="?", default="",
+                    help="for add: a folder, or owner/repo/path on GitHub")
 
     rt = sub.add_parser("routing",
                         help="Capability routing: seed engines, inspect, "
@@ -447,6 +501,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_list(args)
     if args.command == "validate":
         return cmd_validate(args)
+    if args.command == "skills":
+        return cmd_skills(args)
     if args.command == "routing":
         return asyncio.run(cmd_routing(args))
     return 1

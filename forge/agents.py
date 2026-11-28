@@ -22,6 +22,8 @@ class AgentDef:
     temperature: float = 0.3
     description: str = ""
     default_tools: list[str] = field(default_factory=list)
+    # Agent Skills every step using this agent is given (see forge.skills).
+    skills: list[str] = field(default_factory=list)
     # Routing hints, consumed by forge.routing when no model is pinned.
     # task_type must name a row in the task_types table; effort is a named
     # tier (low | medium | high) a node's own `complexity` can override.

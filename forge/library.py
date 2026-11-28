@@ -82,6 +82,7 @@ def load_agents() -> tuple[dict[str, AgentDef], list[str]]:
                 temperature=float(data.get("temperature", 0.3)),
                 description=str(data.get("description") or ""),
                 default_tools=list(data.get("tools") or []),
+                skills=list(data.get("skills") or []),
                 task_type=str(data.get("task_type") or ""),
                 effort=str(data.get("effort") or ""),
             )
@@ -108,6 +109,8 @@ def save_agent(name: str, data: dict) -> Path:
         lines.append(f"effort: {data['effort']}")
     if tools:
         lines.append("tools: [" + ", ".join(tools) + "]")
+    if data.get("skills"):
+        lines.append("skills: [" + ", ".join(data["skills"]) + "]")
     lines += ["prompt: |"]
     lines += [f"  {ln}" for ln in str(data.get("prompt", "")).strip().splitlines()]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

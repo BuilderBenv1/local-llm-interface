@@ -20,6 +20,7 @@ from forge.library import load_agents
 from forge.harness import agent as agent_node
 from forge.harness.graph import Node, Workflow
 from forge.llm import Engine, ModelUnavailable, OllamaError, estimate_tokens
+from forge import skills as skill_lib
 from forge.routing import Decision, NoEligibleEngine, Router, TaskSpec, complexity_of
 from forge.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
 
@@ -116,6 +117,7 @@ class Runner:
         self.workspace = workspace
         self.run_dir = run_dir
         self.agents = {**load_agents()[0], **(agents or {})}
+        self.skills = skill_lib.load_skills()[0]
         self.default_model = default_model
         self.context_window = context_window
         # Capability routing. Engages only where nothing pinned a model - an
@@ -386,6 +388,22 @@ class Runner:
         if not model:
             raise RuntimeError("No model is configured for this step.")
 
+        # Skills are attached by the workflow, not chosen by the model: the
+        # agent's own first, then whatever this node adds.
+        skills = skill_lib.resolve([*definition.skills, *node.skills], self.skills)
+        problem, fatal = skill_lib.budget_problem(skills, self.context_window)
+        if fatal:
+            raise RuntimeError(problem)
+        if problem:
+            await self.log.emit("node.warning", {"id": node.id, "message": problem})
+        role_prompt = skill_lib.compose(definition.prompt, skills)
+        tools = self.tools_for(node)
+        if any(s.files for s in skills):
+            tools = [*tools, skill_lib.ReadSkillFile(skills)]
+        if skills:
+            await self.log.emit("node.skills", {
+                "id": node.id, "skills": [s.name for s in skills]})
+
         task = self.resolve(node, node.prompt)
         ctx = ToolContext(
             workspace=self.workspace, run_id=self.state.id,
@@ -401,8 +419,8 @@ class Runner:
                                               {"id": node.id, "t": chunk}))
 
         result = await agent_node.run_agent(
-            self.engine, model, definition.prompt, task,
-            self.tools_for(node), ctx,
+            self.engine, model, role_prompt, task,
+            tools, ctx,
             max_tool_calls=node.max_tool_calls,
             min_tool_calls=node.min_tool_calls,
             max_output_tokens=node.max_output_tokens,

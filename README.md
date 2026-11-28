@@ -80,9 +80,13 @@ files, ran the tests, and the three generated tests pass under an independent
 
 - **Web UI** — live node timeline, streaming output, tool calls as they happen,
   workspace file browser, workflow editor, model switcher
-- **CLI** — `forge run`, `check`, `list`, `validate`
+- **CLI** — `forge run`, `check`, `list`, `validate`, `skills`
 - **Tools** — files (read/write/edit/list), allowlisted shell, HTTP
 - **Agents** — builder, researcher, planner, reviewer, writer, summariser
+- **Skills** — the open [Agent Skills](https://github.com/anthropics/skills)
+  format: a folder with a `SKILL.md`, attached to a node or an agent with
+  `skills: [name]`. The workflow decides what is loaded, not the model
+  (see `docs/skills.md`)
 - **Capability routing** — run with `-m auto` and each step picks its engine
   from a SQL capability store that learns from recorded outcomes
   (see `docs/routing.md`)
@@ -144,6 +148,7 @@ pip install -r requirements.txt
 forge/
   llm.py            Ollama engine: the guard, continuation, stitching
   agents.py         role definitions
+  skills.py         Agent Skills: loading, prompt assembly, installing
   routing/          capability store (SQL) + the model-aware router
   harness/
     graph.py        workflow DAG, validation, mini-YAML reader
@@ -152,5 +157,6 @@ forge/
   tools/            files, shell, http
   server/           FastAPI + the web UI
 workflows/          your workflows
+skills/             your skills, one folder each
 docs/               design spec and implementation plan
 ```

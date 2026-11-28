@@ -31,6 +31,7 @@ class Node:
     model: str = ""                       # overrides the agent's model
     prompt: str = ""                      # task template, may use {{inputs}}
     tools: list[str] = field(default_factory=list)
+    skills: list[str] = field(default_factory=list)   # Agent Skills, by name
     max_tool_calls: int = 8
     min_tool_calls: int = 0
     max_output_tokens: int = 2048

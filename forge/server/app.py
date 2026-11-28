@@ -699,6 +699,7 @@ def create_app() -> FastAPI:
         return {"agents": [{"name": n, "description": a.description,
                             "prompt": a.prompt, "temperature": a.temperature,
                             "model": a.model, "tools": a.default_tools,
+                            "skills": a.skills,
                             "builtin": not (Path("agents") / f"{n}.yaml").exists()}
                            for n, a in loaded.items()],
                 "problems": problems}
@@ -710,8 +711,23 @@ def create_app() -> FastAPI:
             raise HTTPException(400, "An agent needs a name.")
         if not str(payload.get("prompt") or "").strip():
             raise HTTPException(400, "An agent needs a prompt.")
+        if "skills" not in payload:
+            # The editor does not show skills; saving from it must not drop them.
+            existing = library.load_agents()[0].get(name)
+            if existing and existing.skills:
+                payload = {**payload, "skills": existing.skills}
         path = library.save_agent(name, payload)
         return {"ok": True, "file": path.name}
+
+    @app.get("/api/skills")
+    async def skills() -> dict:
+        from forge import skills as skill_lib
+        loaded, problems = skill_lib.load_skills()
+        return {"skills": [{"name": s.name, "description": s.description,
+                            "tokens": s.tokens, "files": s.files,
+                            "license": s.license}
+                           for s in loaded.values()],
+                "problems": problems}
 
     @app.get("/api/presets")
     async def presets(workflow: str = "") -> list[dict]:
