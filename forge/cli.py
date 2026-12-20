@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+from forge import delegation
 from forge.library import load_agents
 from forge.harness.graph import WorkflowError, from_dict, load
 from forge.harness.runner import Runner
@@ -83,10 +84,14 @@ async def cmd_chat(args: argparse.Namespace) -> int:
     # and a tracker that resets every turn makes every edit cost an extra read.
     registry = build_registry(workspace, shell=args.shell,
                               allow_overwrite=args.overwrite)
+    host = chatmod.ChatHost(engine, registry, model, args.context)
+    delegation.register_tools(registry, host)
     names = ([n.strip() for n in args.tools.split(",") if n.strip()]
              if args.tools else
              ["read_file", "search", "write_file", "edit_file", "list_files",
-              "run_command", "http_request", "remember"])
+              "run_command", "http_request", "remember",
+              "fetch_stored_result", "peer_send",
+              "delegate", "list_children", "steer", "stop_child", "collect"])
     tools = registry.subset(names)
     ctx = ToolContext(workspace=workspace, run_id=c.id)
 
@@ -150,6 +155,9 @@ async def cmd_chat(args: argparse.Namespace) -> int:
             print(f"\n{RED}{e}{RESET}")
         print("\n")
 
+    # A child outliving the chat would keep talking to a model nobody is
+    # reading, so they are stopped here rather than left running.
+    await delegation.reap(host)
     await engine.aclose()
     print(f"{DIM}chat {c.id} · workspace {workspace}{RESET}")
     return 0

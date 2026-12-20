@@ -399,9 +399,10 @@ async def _send_claude(
     if result.session_id:
         chat.claude_session = result.session_id
 
+    served = result.model or claude_code.alias(model)
     message = Message("assistant", result.text or result.error,
                       tools=result.tools, engine="claude",
-                      model=claude_code.alias(model), cost=result.cost_usd)
+                      model=served, cost=result.cost_usd)
     chat.messages.append(message)
     save(chat)
 
@@ -445,3 +446,23 @@ async def _send_kimi(
     if on_event and result.error:
         await on_event("error", {"message": result.error})
     return message
+
+
+class ChatHost:
+    """The slice of Runner that delegation actually needs.
+
+    Chat has no graph, so there is no Runner to hand the orchestrator tools.
+    This carries only the attributes delegation reads, and nothing else - a
+    child still runs as a bounded run_agent loop with its own context.
+    """
+
+    def __init__(self, engine: Engine, registry, model: str,
+                 context_window: int):
+        from forge.library import load_agents
+        self.engine = engine
+        self.tools = registry
+        self.default_model = model
+        self.context_window = context_window
+        self.router = None
+        self.children: dict = {}
+        self.agents = load_agents()[0]
