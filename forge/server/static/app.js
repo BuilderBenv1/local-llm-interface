@@ -6,7 +6,7 @@ const S = {
   workflows: [], runs: [], models: [], templates: [], agents: [], usage: {},
   workflow: null, run: null, active: false, lastInputs: {},
   nodes: new Map(), order: [],
-  started: 0, tokensIn: 0, tokensOut: 0, ctx: 16384,
+  started: 0, tokensIn: 0, tokensOut: 0, ctx: 65536,
   es: null, timer: null,
 };
 
@@ -162,7 +162,7 @@ async function loadRuns() {
   $('runList').innerHTML = S.runs.slice(0, 20).map((r) => `
     <button class="item" data-run="${esc(r.id)}" aria-current="${r.id === S.run}">
       <span class="st ${esc(r.status)}"></span>${esc(r.workflow)}
-      <span class="sub">${esc(r.id)}</span></button>`).join('');
+      <span class="sub">${esc(r.workspace ? `${r.workspace} · ${r.id}` : r.id)}</span></button>`).join('');
   document.querySelectorAll('[data-run]').forEach((el) => {
     el.onclick = () => openRun(el.dataset.run);
   });
@@ -211,6 +211,7 @@ async function startRun(workflow, inputs, preset) {
   try {
     const r = await api('/api/runs', json({
       workflow, inputs, preset, model: $('mdSel').value, context: S.ctx,
+      workspace: $('wsPath').value.trim(),
     }));
     await loadRuns();
     openRun(r.id);
@@ -243,7 +244,7 @@ function openRun(id) {
   if (S.es) { S.es.close(); S.es = null; }
   clearInterval(S.timer);
   S.run = id; S.nodes.clear(); S.order = [];
-  S.tokensIn = S.tokensOut = 0; S.started = Date.now(); S.ended = 0;
+  S.tokensIn = S.tokensOut = 0; S.started = Date.now();
   document.querySelectorAll('[data-run]').forEach((el) =>
     el.setAttribute('aria-current', String(el.dataset.run === id)));
   $('main').innerHTML = '';
@@ -269,7 +270,7 @@ function setBar() {
   $('barIn').textContent = S.tokensIn.toLocaleString();
   $('barOut').textContent = S.tokensOut.toLocaleString();
   if (S.started) {
-    const s = Math.round(((S.ended || Date.now()) - S.started) / 1000);
+    const s = Math.round((Date.now() - S.started) / 1000);
     $('barTime').textContent = s > 90 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
   }
   $('gauge').style.width = `${Math.min(100, (S.tokensIn / S.ctx) * 100)}%`;
@@ -281,7 +282,7 @@ function handle(ev) {
   switch (ev.kind) {
     case 'run.start': {
       setActive(true);
-      S.started = ev.ts * 1000; S.ended = 0;
+      S.started = ev.ts * 1000;
       const wf = S.workflows.find((w) => w.id === S.workflow);
       $('main').innerHTML = `
         <div class="head"><h1>${esc(d.workflow)}</h1><span class="id">${esc(S.run)}</span></div>
@@ -363,7 +364,6 @@ function handle(ev) {
     }
     case 'run.end': {
       setActive(false);
-      S.ended = ev.ts * 1000;
       S.tokensIn = d.tokens_in ?? S.tokensIn;
       S.tokensOut = d.tokens_out ?? S.tokensOut;
       setBar();
@@ -518,6 +518,7 @@ function setMode(mode) {
   $('ask').hidden = !ask;
   $('models').hidden = !models;
   $('wfPick').hidden = !build;
+  $('wsPick').hidden = !build;
   $('runBtn').hidden = !build;
   $('newBtn').hidden = !build;
   if (build) {
@@ -742,7 +743,7 @@ function renderModels_() {
     const v = m.verdict || {};
     const fit = v.fit || 'unknown';
     const pick = m.pick;
-    const cls = esc(fit).replace(/\s+/g, '');   // 'too big' -> 'toobig'
+    const cls = fit === 'too big' ? 'toobig' : esc(fit);
     return `<div class="card" data-fit="${esc(fit)}">
       <div class="line">
         <span class="verdict ${cls}">${esc(fit)}</span>
@@ -883,6 +884,13 @@ $('say').addEventListener('input', (e) => {
 });
 $('say').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+
+// The folder is remembered in the browser, not the database: it is a habit,
+// not a setting, and it should not follow you to a different machine.
+$('wsPath').value = localStorage.getItem('forge.workspace') || '';
+$('wsPath').addEventListener('change', () => {
+  localStorage.setItem('forge.workspace', $('wsPath').value.trim());
 });
 
 (async function start() {

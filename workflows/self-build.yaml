@@ -1,0 +1,42 @@
+name: Self build
+description: Plan, implement and verify one change to Forge.
+inputs:
+  goal: what to change and why
+
+nodes:
+  - id: read
+    kind: agent
+    agent: forge-dev
+    tools: [read_file, search, list_files]
+    max_tool_calls: 6
+    prompt: |
+      Goal: {{goal}}
+      Find what this touches: search for the relevant names, then read only the
+      lines around the matches. Read FORGE.md first.
+      Report the files, the current behaviour, and the smallest change. Write
+      no code.
+
+  - id: build
+    kind: agent
+    agent: forge-dev
+    needs: [read]
+    inputs: { plan: read.text }
+    tools: [read_file, search, write_file, edit_file, list_files, run_command, remember]
+    max_tool_calls: 25
+    prompt: |
+      Goal: {{goal}}
+      Plan: {{plan}}
+
+      The plan is a summary, not file contents. Search to find the spot, read
+      the lines around it, then edit.
+
+      Rules:
+      - write_file creates a file. If the path already exists, use edit_file.
+      - Do not re-read a file you have already read in this node.
+      - Run the tests once the code is written.
+
+  - id: verify
+    kind: tool
+    tool: run_command
+    needs: [build]
+    args: { command: "python -m pytest -q" }

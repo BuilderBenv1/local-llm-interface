@@ -1,6 +1,6 @@
 """Filesystem tools, jailed to the run's workspace.
 
-Two invariants here are not optional, and both come from measurement rather
+Four invariants here are not optional, and all come from measurement rather
 than taste:
 
   * write_file refuses to overwrite an existing file. In one study of a small
@@ -8,9 +8,15 @@ than taste:
     model tries to clobber working code more than half the time.
   * edit_file refuses to touch a file that has not been read in this node, so
     the edit is made against the file's actual current text.
+  * read_file is token-budgeted. A whole-file read is how a node used to fill
+    its window in four calls; it now returns a slice and says where to resume.
+    search exists so a model can find a line without reading a file at all.
+  * a write into protected standing orders is queued for a person, not applied.
+    approvals.intercept owns that decision; the tools only have to ask.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,6 +26,11 @@ from forge.tools.base import Tool, ToolContext, ToolResult, ToolSpec, safe_path
 
 MAX_READ_BYTES = 400_000
 MAX_LINES = 2_000
+READ_TOKENS = 1500          # per call, roughly; over-estimating is the safe way
+SEARCH_HITS = 120
+SEARCH_FILE_BYTES = 200_000
+SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "dist", "build",
+             ".pytest_cache", ".mypy_cache", "site-packages", ".next"}
 
 
 def check_syntax(path: str, content: str) -> str | None:
@@ -53,16 +64,24 @@ class _ReadTracker:
     seen: dict[str, str] = field(default_factory=dict)
 
 
+def _tokens(line: str) -> int:
+    return max(1, len(line) // 3)
+
+
 class ReadFile:
     spec = ToolSpec(
         name="read_file",
-        description="Read a text file from the workspace.",
+        description=("Read part of a text file from the workspace. Returns a "
+                     "token-budgeted slice and says how many lines remain. Use "
+                     "search first when you only need one function."),
         parameters={
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Path relative to the workspace."},
                 "start_line": {"type": "integer", "description": "First line to read, 1-based."},
                 "end_line": {"type": "integer", "description": "Last line to read."},
+                "tokens": {"type": "integer",
+                           "description": "Roughly how many tokens to return. Default 1500."},
             },
             "required": ["path"],
         },
@@ -82,26 +101,44 @@ class ReadFile:
             return ToolResult(False, error=f"'{args.get('path')}' is a folder, not a file.")
         if target.stat().st_size > MAX_READ_BYTES:
             return ToolResult(False, error=(
-                f"'{args.get('path')}' is too large to read in one go. "
-                f"Use start_line and end_line."))
+                f"'{args.get('path')}' is too large to read. Use search to find "
+                f"what you need, then read a line range."))
         try:
             text = target.read_text(encoding="utf-8", errors="replace")
         except OSError as e:
             return ToolResult(False, error=f"Could not read the file: {e}")
 
+        # The tracker holds the whole file, so read-before-edit is satisfied
+        # even when only a slice was shown.
         self._tracker.seen[str(target)] = text
 
-        lines = text.splitlines()
+        lines = text.splitlines() or [""]
         start = max(1, int(args.get("start_line") or 1))
-        end = int(args.get("end_line") or min(len(lines), start + MAX_LINES - 1))
-        end = min(end, len(lines), start + MAX_LINES - 1)
-        window = lines[start - 1:end]
+        if start > len(lines):
+            return ToolResult(False, error=(
+                f"'{args.get('path')}' has {len(lines)} lines; {start} is past the end."))
+        budget = int(args.get("tokens") or READ_TOKENS)
+        hard_end = int(args.get("end_line") or len(lines))
+
+        window: list[str] = []
+        used = 0
+        for i in range(start - 1, min(len(lines), hard_end)):
+            cost = _tokens(lines[i])
+            if window and used + cost > budget:
+                break
+            window.append(lines[i])
+            used += cost
+            if len(window) >= MAX_LINES:
+                break
+
+        end = start + len(window) - 1
         numbered = "\n".join(f"{i}: {line}" for i, line in enumerate(window, start))
-        suffix = ""
         if end < len(lines):
-            suffix = f"\n\n[showing lines {start}-{end} of {len(lines)}]"
-        return ToolResult(True, output=numbered + suffix,
-                          data={"lines": len(lines), "path": str(target)})
+            numbered += (f"\n\n[lines {start}-{end} of {len(lines)}. "
+                         f"Continue with start_line={end + 1}.]")
+        return ToolResult(True, output=numbered,
+                          data={"lines": len(lines), "path": str(target),
+                                "showing": [start, end]})
 
 
 class WriteFile:
@@ -144,6 +181,7 @@ class WriteFile:
                 f"'{raw_path}' was not written because it is not valid: "
                 f"{problem} Send the corrected file."))
 
+        # Protected standing orders are queued for a person rather than applied.
         queued = approvals.intercept(target, raw_path, str(content),
                                      "write_file", ctx)
         if queued is not None:
@@ -271,7 +309,8 @@ class ListFiles:
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Folder to list. Defaults to the workspace root."},
+                "path": {"type": "string",
+                         "description": "Folder to list. Defaults to the workspace root."},
             },
             "required": [],
         },
@@ -284,13 +323,16 @@ class ListFiles:
             return ToolResult(False, error=str(e))
         if not root.exists():
             return ToolResult(False, error=f"'{args.get('path')}' does not exist.")
-        skip = {"__pycache__", "node_modules", ".git", ".venv", "dist", "build"}
+        # safe_path resolves, so the base has to be resolved too. Paths are
+        # reported from the workspace root, because that is what read_file and
+        # edit_file expect.
+        base = ctx.workspace.resolve()
         entries = []
         for p in sorted(root.rglob("*")):
-            if any(part in skip for part in p.parts):
+            if any(part in SKIP_DIRS for part in p.parts):
                 continue
             if p.is_file():
-                entries.append(f"{p.relative_to(ctx.workspace).as_posix()}  "
+                entries.append(f"{p.relative_to(base).as_posix()}  "
                                f"({p.stat().st_size} bytes)")
             if len(entries) >= 400:
                 entries.append("... (truncated)")
@@ -299,8 +341,71 @@ class ListFiles:
                           data={"count": len(entries)})
 
 
+class Search:
+    spec = ToolSpec(
+        name="search",
+        description=("Find a string or regular expression across the workspace. "
+                     "Returns file:line and the matching line. Cheaper than "
+                     "reading files to find where something lives."),
+        parameters={
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string",
+                            "description": "Text to find, or a regex."},
+                "path": {"type": "string",
+                         "description": "Folder to search. Defaults to the workspace root."},
+                "ignore_case": {"type": "boolean", "description": "Default false."},
+            },
+            "required": ["pattern"],
+        },
+    )
+
+    async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        pattern = str(args.get("pattern", ""))
+        if not pattern:
+            return ToolResult(False, error="No pattern was given.")
+        try:
+            rx = re.compile(pattern, re.I if args.get("ignore_case") else 0)
+        except re.error:
+            rx = re.compile(re.escape(pattern), re.I if args.get("ignore_case") else 0)
+        try:
+            root = safe_path(ctx.workspace, str(args.get("path") or "."))
+        except ValueError as e:
+            return ToolResult(False, error=str(e))
+        if not root.exists():
+            return ToolResult(False, error=f"'{args.get('path')}' does not exist.")
+
+        base = ctx.workspace.resolve()
+        hits: list[str] = []
+        scanned = 0
+        for p in sorted(root.rglob("*")):
+            if any(part in SKIP_DIRS for part in p.parts):
+                continue
+            if not p.is_file() or p.stat().st_size > SEARCH_FILE_BYTES:
+                continue
+            scanned += 1
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            rel = p.relative_to(base).as_posix()
+            for n, line in enumerate(text.splitlines(), 1):
+                if rx.search(line):
+                    hits.append(f"{rel}:{n}: {line.strip()[:160]}")
+                    if len(hits) >= SEARCH_HITS:
+                        break
+            if len(hits) >= SEARCH_HITS:
+                hits.append(f"... stopped at {SEARCH_HITS} matches")
+                break
+        if not hits:
+            return ToolResult(True, output=f"No match in {scanned} files.",
+                              data={"matches": 0})
+        return ToolResult(True, output="\n".join(hits),
+                          data={"matches": len(hits), "files": scanned})
+
+
 def build(workspace: Path, allow_overwrite: bool = False) -> list[Tool]:
     """File tools share one read-tracker, so read-before-edit works across them."""
     tracker = _ReadTracker()
     return [ReadFile(tracker), WriteFile(tracker, allow_overwrite),
-            EditFile(tracker), ListFiles()]
+            EditFile(tracker), ListFiles(), Search()]

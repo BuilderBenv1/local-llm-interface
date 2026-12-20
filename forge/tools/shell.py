@@ -1,10 +1,15 @@
 """Running commands, on a leash.
 
-Never uses a shell. The command is an argument list, the executable must be on
-an allowlist, the working directory is the run's workspace, output is capped and
-there is always a timeout. An agent that can run arbitrary shell is an agent
-that can do arbitrary damage, and small models are exactly the ones you should
-not trust with that.
+By default never uses a shell: the command is an argument list, the executable
+must be on an allowlist, the working directory is the workspace, output is
+capped and there is always a timeout. An agent that can run arbitrary shell is
+an agent that can do arbitrary damage, and small models are exactly the ones
+you should not trust with that.
+
+`shell=True` is the opt-in for pipes and redirection, because real repository
+work needs them. Only the first token can be checked then, so the leash
+shortens rather than disappears - the jail, the timeout and the output cap all
+still apply.
 """
 from __future__ import annotations
 
@@ -44,9 +49,10 @@ class RunCommand:
     )
 
     def __init__(self, allowlist: set[str] | None = None,
-                 default_timeout: float = 120.0):
+                 default_timeout: float = 120.0, shell: bool = False):
         self.allowlist = allowlist or set(DEFAULT_ALLOWLIST)
         self.default_timeout = default_timeout
+        self.shell = shell
 
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         raw = str(args.get("command", "")).strip()
@@ -58,46 +64,66 @@ class RunCommand:
         # rejecting it.
         raw = raw.replace("2>&1", "").strip()
 
-        try:
-            argv = shlex.split(raw, posix=False)
-        except ValueError as e:
-            return ToolResult(False, error=f"Could not read that command: {e}")
-        if not argv:
-            return ToolResult(False, error="No command was given.")
-
-        # Shell metacharacters would be meaningless without a shell, so reject
-        # them rather than silently running something different from what the
-        # model intended.
-        for token in argv:
-            if any(ch in token for ch in ("&&", "||", "|", ">", "<", ";", "`", "$(")):
+        argv: list[str] = []
+        if self.shell:
+            first = raw.split()[0].strip("\"'")
+            exe = Path(first).name.lower()
+            exe = exe[:-4] if exe.endswith(".exe") else exe
+            if exe not in self.allowlist:
                 return ToolResult(False, error=(
-                    "Pipes and redirection are not available, and are not "
-                    "needed: the full output of the command is returned to "
-                    "you already, truncated if it is very long. Run the bare "
-                    "command on its own, e.g. 'python -m pytest -q'."))
+                    f"'{exe}' is not an allowed command. Allowed: "
+                    f"{', '.join(sorted(self.allowlist))}."))
+            if shutil.which(first) is None:
+                return ToolResult(False, error=(
+                    f"'{exe}' is not installed on this computer."))
+        else:
+            try:
+                argv = shlex.split(raw, posix=False)
+            except ValueError as e:
+                return ToolResult(False, error=f"Could not read that command: {e}")
+            if not argv:
+                return ToolResult(False, error="No command was given.")
 
-        exe = Path(argv[0].strip('"')).name.lower()
-        exe = exe[:-4] if exe.endswith(".exe") else exe
-        if exe not in self.allowlist:
-            return ToolResult(False, error=(
-                f"'{exe}' is not an allowed command. Allowed: "
-                f"{', '.join(sorted(self.allowlist))}."))
-        if shutil.which(argv[0].strip('"')) is None:
-            return ToolResult(False, error=(
-                f"'{exe}' is not installed on this computer."))
+            # Shell metacharacters would be meaningless without a shell, so
+            # reject them rather than silently running something different from
+            # what the model intended.
+            for token in argv:
+                if any(ch in token for ch in ("&&", "||", "|", ">", "<", ";",
+                                              "`", "$(")):
+                    return ToolResult(False, error=(
+                        "Pipes and redirection are not available here. Run the "
+                        "bare command on its own, e.g. 'python -m pytest -q', "
+                        "or start a chat with --shell."))
+
+            exe = Path(argv[0].strip('"')).name.lower()
+            exe = exe[:-4] if exe.endswith(".exe") else exe
+            if exe not in self.allowlist:
+                return ToolResult(False, error=(
+                    f"'{exe}' is not an allowed command. Allowed: "
+                    f"{', '.join(sorted(self.allowlist))}."))
+            if shutil.which(argv[0].strip('"')) is None:
+                return ToolResult(False, error=(
+                    f"'{exe}' is not installed on this computer."))
 
         timeout = min(float(args.get("timeout") or self.default_timeout), 900.0)
         ctx.workspace.mkdir(parents=True, exist_ok=True)
-        await ctx.event("command", {"argv": argv, "state": "start"})
+        await ctx.event("command", {"argv": argv or [raw], "state": "start"})
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv, cwd=str(ctx.workspace),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
+            if self.shell:
+                proc = await asyncio.create_subprocess_shell(
+                    raw, cwd=str(ctx.workspace),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+            else:
+                proc = await asyncio.create_subprocess_exec(
+                    *argv, cwd=str(ctx.workspace),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
         except (OSError, ValueError) as e:
-            return ToolResult(False, error=f"Could not start '{exe}': {e}")
+            return ToolResult(False, error=f"Could not start the command: {e}")
 
         try:
             raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -114,7 +140,7 @@ class RunCommand:
             text = (f"{text[:head]}\n\n... [output truncated] ...\n\n{text[-tail:]}")
 
         code = proc.returncode
-        await ctx.event("command", {"argv": argv, "state": "done",
+        await ctx.event("command", {"argv": argv or [raw], "state": "done",
                                     "returncode": code, "timed_out": timed_out})
 
         if timed_out:

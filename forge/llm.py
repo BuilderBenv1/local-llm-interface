@@ -1,6 +1,6 @@
 """Ollama transport and the generation guard.
 
-This module is the only thing in Chambers that talks to the model. It carries
+This module is the only thing in Forge that talks to the model. It carries
 the protocol invariants that stop the two silent failure modes of local models:
 
   * an oversized prompt being quietly truncated to half the context window
@@ -25,6 +25,11 @@ CONTINUE_HINT = (
     "Resume mid-sentence if that is where you stopped."
 )
 
+# Ollama's phrasing when prompt plus output will not fit. The window can be
+# widened to the model's real maximum, which costs one reload and saves the
+# node; continuing without widening cannot help.
+CONTEXT_WALL = "exceeds the available context"
+
 
 @dataclass
 class Completion:
@@ -37,6 +42,7 @@ class Completion:
     continuations: int = 0
     truncated: bool = False          # ran out of continuation attempts
     context_wall: bool = False       # stopped against the window, not our cap
+    widened: int = 0                 # window was raised to this after a wall
 
     def hit_token_cap(self, num_predict: int | None) -> bool:
         """`done_reason == "length"` is overloaded: it means either we reached
@@ -56,6 +62,10 @@ class OllamaError(Exception):
     def __init__(self, status: int, kind: str, message: str, detail: dict):
         super().__init__(message)
         self.status, self.kind, self.detail = status, kind, detail
+
+    @property
+    def is_context_wall(self) -> bool:
+        return CONTEXT_WALL in str(self).lower()
 
 
 @dataclass
@@ -130,6 +140,18 @@ class Engine:
         self._pinned_ctx[model] = value
         return value
 
+    def widen(self, model: str) -> int:
+        """Raise the pinned window to the model's real maximum.
+
+        Called only after a context-wall error, so the reload cost is paid once
+        per model rather than being charged to every call up front.
+        """
+        info = self._info.get(model)
+        if info is None:
+            return self._pinned_ctx.get(model, 0)
+        self._pinned_ctx[model] = max(info.max_context, self._pinned_ctx.get(model, 0))
+        return self._pinned_ctx[model]
+
     # ---------------------------------------------------------------- chat --
     async def chat(
         self,
@@ -151,8 +173,22 @@ class Engine:
         predict = max(1, num_predict)              # 0 means "unset" to Ollama
         want_think = think if (think and info.can_think) else False
 
-        first = await self._once(model, messages, ctx, predict, temperature,
-                                 top_p, want_think, stop, on_text)
+        try:
+            first = await self._once(model, messages, ctx, predict, temperature,
+                                     top_p, want_think, stop, on_text)
+        except OllamaError as e:
+            if not e.is_context_wall:
+                raise
+            # The prompt does not fit. Widen to the model's maximum and try
+            # once more rather than failing a node we could still run.
+            widened = self.widen(model)
+            if widened <= ctx:
+                raise
+            ctx = widened
+            first = await self._once(model, messages, ctx, predict, temperature,
+                                     top_p, want_think, stop, on_text)
+            first.widened = widened
+
         return await self._continue(model, messages, first, ctx, predict,
                                     temperature, top_p, stop, on_text,
                                     max_continuations)

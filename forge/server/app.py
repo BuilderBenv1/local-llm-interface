@@ -18,12 +18,9 @@ from fastapi.staticfiles import StaticFiles
 
 from forge import chat as chatmod
 from forge import claude_code
-from forge.approvals import ApprovalStore
 from forge import kimi as kimimod
 from forge import discover, hub, profile as profiles, pull
-from forge import jobs as jobsmod
 from forge import library
-from forge import moa as moamod
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
 from forge.llm import Engine
@@ -57,7 +54,6 @@ class Live:
     def __init__(self, run_id: str, runner: Runner, task: asyncio.Task):
         self.run_id, self.runner, self.task = run_id, runner, task
 
-
 def create_app() -> FastAPI:
     app = FastAPI(title="Forge", docs_url=None, redoc_url=None)
     engine = Engine()
@@ -76,33 +72,6 @@ def create_app() -> FastAPI:
     @app.on_event("startup")
     async def _startup() -> None:
         app.state.sweeper = asyncio.create_task(_sweep())
-        app.state.job_loop = asyncio.create_task(_job_loop())
-
-    async def _job_loop() -> None:
-        """Run scheduled jobs as they come due. 30-second resolution is
-        plenty for schedules measured in minutes; the claim happens BEFORE
-        the run, so a crash mid-run cannot make this loop spin."""
-        while True:
-            try:
-                store = jobsmod.JobStore()
-                try:
-                    for job in store.due():
-                        store.claim(job["job_id"])
-                        try:
-                            await jobsmod.execute(store, job, engine)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as e:              # noqa: BLE001
-                            run_row = store.start_run(job["job_id"], "")
-                            store.finish_run(run_row, status="failed",
-                                             error=str(e))
-                finally:
-                    store.close()
-            except asyncio.CancelledError:
-                raise
-            except Exception:                               # noqa: BLE001
-                pass                # a broken tick must not kill the loop
-            await asyncio.sleep(30)
 
     async def _sweep() -> None:
         """Scan Hugging Face a few times a day, in the background.
@@ -150,10 +119,9 @@ def create_app() -> FastAPI:
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
-        for name in ("sweeper", "job_loop"):
-            task = getattr(app.state, name, None)
-            if task:
-                task.cancel()
+        task = getattr(app.state, "sweeper", None)
+        if task:
+            task.cancel()
         for entry in live.values():
             entry.runner.stop()
         await engine.aclose()
@@ -165,23 +133,8 @@ def create_app() -> FastAPI:
                   "models": claude_code.catalogue()}
         kimi = {"available": kimimod.available(),
                 "models": kimimod.catalogue() if kimimod.available() else []}
-        moa_models: list[dict] = []
-        try:
-            rstore = RoutingStore()
-            try:
-                moa_models = [
-                    {"name": f"moa:{c['name']}", "label": f"MoA {c['name']}",
-                     "engine": "moa", "aggregator": c["aggregator"],
-                     "references": json.loads(c["reference_models"])}
-                    for c in rstore.moa_configs()]
-            finally:
-                rstore.close()
-        except Exception:                                       # noqa: BLE001
-            pass
-        moa_info = {"available": bool(moa_models), "models": moa_models}
         if not await engine.available():
-            return {"ready": False, "claude": claude, "kimi": kimi,
-                    "moa": moa_info, "models": [],
+            return {"ready": False, "claude": claude, "kimi": kimi, "models": [],
                     "message": "Ollama is not running. Start it and refresh."}
         models = await engine.installed_models()
         detail = []
@@ -193,7 +146,6 @@ def create_app() -> FastAPI:
             except Exception:
                 detail.append({"name": m, "context": 0, "capabilities": []})
         return {"ready": True, "models": detail, "claude": claude, "kimi": kimi,
-                "moa": moa_info,
                 "agents": [{"name": n, "description": a.description,
                             "tools": a.default_tools}
                            for n, a in library.load_agents()[0].items()],
@@ -283,6 +235,12 @@ def create_app() -> FastAPI:
                 entry["status"] = "interrupted"
             entry["resumable"] = (entry["status"] in ("interrupted", "failed", "stopped")
                                   and bool(entry.get("workflow_id")))
+            marker = d / "workspace.txt"
+            if marker.exists():
+                try:
+                    entry["workspace"] = marker.read_text(encoding="utf-8").strip()
+                except OSError:
+                    pass
             out.append(entry)
         return out
 
@@ -314,6 +272,17 @@ def create_app() -> FastAPI:
             run_id += "a"
         run_dir = RUNS / run_id
         workspace = run_dir / "workspace"
+        # A run can be pointed at a real folder. The path is recorded in the run
+        # dir so the file browser, resume and the state on disk all agree where
+        # it was, instead of each re-deriving it and drifting apart.
+        chosen = str(payload.get("workspace") or "").strip()
+        if chosen:
+            candidate = Path(chosen).expanduser()
+            if not candidate.is_dir():
+                raise HTTPException(400, f"{candidate} is not a folder.")
+            workspace = candidate.resolve()
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "workspace.txt").write_text(str(workspace), encoding="utf-8")
 
         runner = Runner(
             wf, engine=engine, tools=build_registry(workspace),
@@ -336,7 +305,8 @@ def create_app() -> FastAPI:
 
         task = asyncio.create_task(go())
         live[run_id] = Live(run_id, runner, task)
-        return {"id": run_id, "model": model, "workflow": wf.name}
+        return {"id": run_id, "model": model, "workflow": wf.name,
+                "workspace": str(workspace)}
 
     @app.post("/api/runs/{run_id}/resume")
     async def resume_run(run_id: str) -> dict:
@@ -381,7 +351,7 @@ def create_app() -> FastAPI:
         elif model not in models:
             model = next((m for m in models if "qwen3" in m.lower()), models[0])
 
-        workspace = d / "workspace"
+        workspace = _workspace_of(d)
         runner = Runner(
             wf, engine=engine, tools=build_registry(workspace),
             workspace=workspace, run_dir=d, default_model=model,
@@ -478,19 +448,9 @@ def create_app() -> FastAPI:
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
 
-    @app.get("/api/runs/{run_id}/children")
-    async def run_children(run_id: str) -> list[dict]:
-        """The durable delegation registry for one run."""
-        from forge.delegation import ChildStore
-        store = ChildStore()
-        try:
-            return store.for_parent(run_id)
-        finally:
-            store.close()
-
     @app.get("/api/runs/{run_id}/files")
     async def run_files(run_id: str) -> list[dict]:
-        ws = _run_dir(run_id) / "workspace"
+        ws = _workspace_of(_run_dir(run_id))
         if not ws.exists():
             return []
         skip = {"__pycache__", ".pytest_cache", "node_modules", ".git"}
@@ -505,7 +465,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/runs/{run_id}/file")
     async def run_file(run_id: str, path: str) -> dict:
-        ws = (_run_dir(run_id) / "workspace").resolve()
+        ws = _workspace_of(_run_dir(run_id)).resolve()
         target = (ws / path).resolve()
         if ws not in target.parents:
             raise HTTPException(400, "Outside the workspace.")
@@ -515,6 +475,22 @@ def create_app() -> FastAPI:
             raise HTTPException(413, "That file is too large to show.")
         return {"path": path,
                 "content": target.read_text(encoding="utf-8", errors="replace")}
+
+    def _workspace_of(d: Path) -> Path:
+        """Where this run's files actually are.
+
+        A run either has its own scratch folder or was pointed at a real one;
+        the marker decides which, so nothing has to guess.
+        """
+        marker = d / "workspace.txt"
+        if marker.exists():
+            try:
+                p = Path(marker.read_text(encoding="utf-8").strip())
+                if p.is_dir():
+                    return p.resolve()
+            except OSError:
+                pass
+        return d / "workspace"
 
     def _run_dir(run_id: str) -> Path:
         safe = "".join(c for c in run_id if c.isalnum() or c in "-_")
@@ -571,15 +547,7 @@ def create_app() -> FastAPI:
             raise HTTPException(400, "Say something first.")
 
         model = payload.get("model") or c.model
-        if moamod.is_moa(model):
-            try:
-                moamod.config_for(model)
-            except ValueError as e:
-                raise HTTPException(400, str(e))
-            if not await engine.available():
-                raise HTTPException(503, "Ollama is not running - the "
-                                         "mixture's reference models need it.")
-        elif claude_code.is_claude(model) or kimimod.is_kimi(model):
+        if claude_code.is_claude(model) or kimimod.is_kimi(model):
             # Ollama is irrelevant to this turn, so its being down must not
             # block it - the point of several engines is that one can be out.
             if claude_code.is_claude(model) and not claude_code.available():
@@ -804,138 +772,6 @@ def create_app() -> FastAPI:
     @app.get("/api/suggestion/{wid}")
     async def suggestion(wid: str) -> dict:
         return library.suggestion_for(wid) or {}
-
-    # --------------------------------------------------------------- jobs --
-    @app.get("/api/jobs")
-    async def jobs_list() -> list[dict]:
-        store = jobsmod.JobStore()
-        try:
-            out = []
-            for job in store.jobs():
-                recent = store.runs(job["job_id"], limit=1)
-                job["last_status"] = recent[0]["status"] if recent else ""
-                out.append(job)
-            return out
-        finally:
-            store.close()
-
-    @app.post("/api/jobs")
-    async def jobs_create(payload: dict) -> dict:
-        store = jobsmod.JobStore()
-        try:
-            every = payload.get("every")
-            job_id = store.add(
-                name=str(payload.get("name") or "job"),
-                workflow_id=str(payload.get("workflow") or ""),
-                inputs=payload.get("inputs") or {},
-                model=str(payload.get("model") or ""),
-                every_seconds=(jobsmod.parse_every(str(every)) if every
-                               else None),
-                at_time=str(payload["at"]) if payload.get("at") else None,
-                continuity=bool(payload.get("continuity")),
-                monitor=bool(payload.get("monitor")))
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        finally:
-            store.close()
-        return {"ok": True, "job_id": job_id}
-
-    @app.get("/api/jobs/{job_id}")
-    async def jobs_detail(job_id: str) -> dict:
-        store = jobsmod.JobStore()
-        try:
-            job = store.get(job_id)
-            if job is None:
-                raise HTTPException(404, "No such job.")
-            job["runs"] = store.runs(job_id)
-            return job
-        finally:
-            store.close()
-
-    @app.post("/api/jobs/{job_id}/run")
-    async def jobs_run_now(job_id: str) -> dict:
-        store = jobsmod.JobStore()
-        job = store.get(job_id)
-        if job is None:
-            store.close()
-            raise HTTPException(404, "No such job.")
-        result = await jobsmod.execute(store, job, engine)
-        store.close()
-        return result
-
-    @app.patch("/api/jobs/{job_id}")
-    async def jobs_patch(job_id: str, payload: dict) -> dict:
-        store = jobsmod.JobStore()
-        try:
-            if "enabled" in payload:
-                store.set_enabled(job_id, bool(payload["enabled"]))
-            return {"ok": True}
-        except KeyError:
-            raise HTTPException(404, "No such job.")
-        finally:
-            store.close()
-
-    @app.delete("/api/jobs/{job_id}")
-    async def jobs_delete(job_id: str) -> dict:
-        store = jobsmod.JobStore()
-        try:
-            store.remove(job_id)
-            return {"ok": True}
-        except KeyError:
-            raise HTTPException(404, "No such job.")
-        finally:
-            store.close()
-
-    # -------------------------------------------------------------- peers --
-    @app.get("/api/peers")
-    async def peers_handles() -> list[dict]:
-        """Every agent handle that has sent or received, read-only."""
-        from forge.peers import PeerStore
-        store = PeerStore()
-        try:
-            return store.handles()
-        finally:
-            store.close()
-
-    @app.get("/api/peers/{agent}")
-    async def peers_thread(agent: str) -> list[dict]:
-        from forge.peers import PeerStore
-        store = PeerStore()
-        try:
-            return store.thread(agent)
-        finally:
-            store.close()
-
-    # ----------------------------------------------------------- approvals --
-    @app.get("/api/approvals")
-    async def approvals_open() -> list[dict]:
-        """Open agent proposals against protected files. `proposed` is elided
-        - the diff is the readable form; approval applies the stored content."""
-        store = ApprovalStore()
-        try:
-            return [{k: v for k, v in row.items() if k != "proposed"}
-                    for row in store.pending()]
-        finally:
-            store.close()
-
-    @app.post("/api/approvals/{write_id}")
-    async def approvals_decide(write_id: str, payload: dict) -> dict:
-        decision = str(payload.get("decision") or "")
-        if decision not in ("approve", "reject"):
-            raise HTTPException(400, "decision must be approve or reject.")
-        store = ApprovalStore()
-        try:
-            if decision == "approve":
-                target = store.approve(write_id, decided_by="ui",
-                                       note=str(payload.get("note") or ""))
-                return {"ok": True, "applied": str(target)}
-            store.reject(write_id, decided_by="ui",
-                         note=str(payload.get("note") or ""))
-            return {"ok": True, "applied": ""}
-        except KeyError as e:
-            raise HTTPException(404, str(e.args[0]))
-        finally:
-            store.close()
 
     # ------------------------------------------------------------- static --
     @app.get("/")

@@ -8,6 +8,10 @@ transcript that grows every single turn. Left alone it fills the context window,
 and Ollama then silently discards the oldest half of the prompt with no error.
 That is the exact failure this project exists to prevent, so compaction is not
 an optional nicety here; it is the feature.
+
+Compaction is lossy, so two things are deliberately kept outside it: the folder
+the chat is pointed at, and the pinned facts. The opening ask is pinned
+automatically, because the one thing a summary must never eat is the goal.
 """
 from __future__ import annotations
 
@@ -23,12 +27,17 @@ from forge.harness.agent import (NO_TOOLS_LEFT, STUCK, clean_reply,
                                  _build_system)
 from forge import claude_code
 from forge import kimi as kimimod
-from forge import moa
-from forge import spill
 from forge.llm import Engine, estimate_tokens
 from forge.tools.base import Tool, ToolContext, ToolResult
 
 CHATS = Path.home() / ".forge" / "chats"
+ASK = Path.home() / ".forge" / "ask"
+
+# Project notes the agent is given every turn, if the folder keeps any.
+BRIEF_NAMES = ("FORGE.md", ".forge/context.md")
+BRIEF_CAP = 6000          # hard: this rides on every single turn
+PINS_CAP = 12             # facts compaction is forbidden to eat
+PIN_CHARS = 400
 
 SYSTEM = """You are a direct, capable assistant running on this computer.
 
@@ -65,6 +74,8 @@ class Chat:
     updated: float = field(default_factory=time.time)
     model: str = ""
     think: bool = False
+    workspace: str = ""            # absolute; "" means this chat's scratch dir
+    pinned: list[str] = field(default_factory=list)
     messages: list[Message] = field(default_factory=list)
     summary: str = ""              # compacted older turns
     compactions: int = 0
@@ -118,6 +129,7 @@ def list_chats() -> list[dict]:
             raw = json.loads(p.read_text(encoding="utf-8"))
             out.append({"id": raw["id"], "title": raw.get("title", "Chat"),
                         "updated": raw.get("updated", 0),
+                        "workspace": raw.get("workspace", ""),
                         "messages": len(raw.get("messages", []))})
         except Exception:
             continue
@@ -128,9 +140,80 @@ def delete(chat_id: str) -> None:
     _path(chat_id).unlink(missing_ok=True)
 
 
+# ------------------------------------------------------------- workspace --
+def workspace_for(chat: Chat) -> Path:
+    """Where this chat's tools are jailed to.
+
+    A chat pointed at a real folder works there; an unpointed one gets its own
+    scratch dir, as before. Resolved every turn, so a folder that disappears
+    falls back instead of failing the turn.
+    """
+    if chat.workspace:
+        p = Path(chat.workspace)
+        if p.is_dir():
+            return p.resolve()
+    p = ASK / chat.id
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def set_workspace(chat: Chat, raw: str) -> Path:
+    """Point a chat at a folder. Validated once, here, so the tool jail is
+    never built on a path that turns out not to exist."""
+    if not str(raw).strip():
+        chat.workspace = ""
+        return workspace_for(chat)
+    p = Path(raw).expanduser()
+    if not p.exists():
+        raise ValueError(f"{p} does not exist.")
+    if not p.is_dir():
+        raise ValueError(f"{p} is a file, not a folder.")
+    chat.workspace = str(p.resolve())
+    return p.resolve()
+
+
+def brief(workspace: Path) -> str:
+    """The project's own notes, capped hard.
+
+    A brief that grows to fill the window has replaced the problem it was meant
+    to solve, so this is truncated rather than trusted.
+    """
+    for name in BRIEF_NAMES:
+        f = workspace / name
+        try:
+            if f.is_file():
+                text = f.read_text(encoding="utf-8", errors="replace").strip()
+                if text:
+                    return text[:BRIEF_CAP]
+        except OSError:
+            continue
+    return ""
+
+
+def pin(chat: Chat, fact: str) -> bool:
+    fact = " ".join(fact.split())[:PIN_CHARS]
+    if not fact or fact in chat.pinned:
+        return False
+    chat.pinned.append(fact)
+    del chat.pinned[:-PINS_CAP]
+    return True
+
+
 # ----------------------------------------------------------------- turn ----
-def _build_messages(chat: Chat, tools: list[Tool]) -> list[dict]:
+def _build_messages(chat: Chat, tools: list[Tool],
+                    workspace: Path | None = None) -> list[dict]:
     system = _build_system(SYSTEM, tools) if tools else SYSTEM
+    if workspace:
+        system += (f"\n\n## Where you are\n\nYou are working in {workspace}. "
+                   f"Paths you give a tool are relative to it, and nothing "
+                   f"outside it can be reached.")
+        note = brief(workspace)
+        if note:
+            system += f"\n\n## Project notes\n\n{note}"
+    if chat.pinned:
+        # Outside the summary on purpose: a summary is lossy and the goal is not.
+        system += ("\n\n## Pinned - these must survive\n\n"
+                   + "\n".join(f"- {p}" for p in chat.pinned))
     if chat.summary:
         system += f"\n\n## Earlier in this conversation\n\n{chat.summary}"
     out = [{"role": "system", "content": system}]
@@ -150,8 +233,9 @@ async def compact(chat: Chat, engine: Engine, model: str, context_window: int,
 
     Keeps the most recent exchanges verbatim, because those carry the thread of
     what is happening now, and replaces everything before them with notes. The
-    first user message is preserved separately in the summary prompt so the
-    original goal can never be summarised away.
+    pins are handed to the summariser so names, paths and decisions survive
+    consistent, and they are re-injected separately every turn regardless of
+    what the summary ends up saying.
     """
     if len(chat.messages) <= keep_recent + 2:
         return False
@@ -164,10 +248,12 @@ async def compact(chat: Chat, engine: Engine, model: str, context_window: int,
         return False
 
     prior = f"Notes so far:\n{chat.summary}\n\n" if chat.summary else ""
+    pinned = ("Facts that must not be lost:\n"
+              + "\n".join(f"- {p}" for p in chat.pinned) + "\n\n") if chat.pinned else ""
     result = await engine.chat(
         model,
         [{"role": "system", "content": SUMMARY_PROMPT},
-         {"role": "user", "content": f"{prior}Conversation:\n\n{transcript}"}],
+         {"role": "user", "content": f"{pinned}{prior}Conversation:\n\n{transcript}"}],
         num_ctx=context_window, num_predict=700, temperature=0.2, think=False)
 
     chat.summary = result.text.strip() or chat.summary
@@ -195,17 +281,13 @@ async def send(
     if chat.title == "New chat":
         chat.title = (text.strip().splitlines()[0] or "Chat")[:60]
 
-    if moa.is_moa(model):
-        config = moa.config_for(model)     # unknown mixture fails loudly here
-        if tools:
-            # Tool turns bypass the mixture: the aggregator answers alone,
-            # through whichever dispatch below owns it.
-            model = config["aggregator"]
-        else:
-            return await _send_moa(chat, text, model=model, engine=engine,
-                                   context_window=context_window,
-                                   max_output_tokens=max_output_tokens,
-                                   on_text=on_text, on_event=on_event)
+    # Resolved once, before anything runs: the jail is set for the whole turn,
+    # and the pins travel with the turn rather than in the model's memory.
+    workspace = workspace_for(chat)
+    ctx.workspace = workspace
+    ctx.settings.setdefault("pins", list(chat.pinned))
+    if not chat.pinned:
+        pin(chat, text)          # the opening ask must outlive every compaction
 
     if claude_code.is_claude(model):
         return await _send_claude(chat, text, model=model, tools=tools,
@@ -218,7 +300,7 @@ async def send(
     # Compact BEFORE sending, never after. Discovering the prompt was too big
     # by having it silently truncated is the failure we are avoiding.
     budget = context_window - max_output_tokens - 400
-    while _prompt_size(_build_messages(chat, tools)) > budget:
+    while _prompt_size(_build_messages(chat, tools, workspace)) > budget:
         # Announce only a compaction that actually happened. The loop exits by
         # asking compact() to run and being told there is nothing left to fold,
         # so announcing before the attempt reports one compaction too many.
@@ -228,11 +310,7 @@ async def send(
             await on_event("compacting", {"turns": len(chat.messages)})
 
     by_name = {t.spec.name: t for t in tools}
-    if tools:
-        # Callable but unadvertised, same as the workflow loop: the spillover
-        # stub introduces it when a stored result exists.
-        by_name.setdefault("fetch_stored_result", spill.FetchStoredResult())
-    messages = _build_messages(chat, tools)
+    messages = _build_messages(chat, tools, workspace)
     used_tools: list[dict] = []
     fail_streak: dict[str, int] = {}
     reply = ""
@@ -280,46 +358,16 @@ async def send(
                                          "error": outcome.error})
 
         fail_streak[name] = 0 if outcome.ok else fail_streak.get(name, 0) + 1
-        parts = [f"Result of {name}:", "", spill.render(outcome, name, ctx)]
+        parts = [f"Result of {name}:", "", outcome.for_model()]
         if fail_streak.get(name, 0) >= 3:
             parts += ["", STUCK.format(tool=name, n=fail_streak[name])]
             fail_streak[name] = 0
         messages.append({"role": "user", "content": "\n".join(parts)})
 
+    # Tools append to ctx.settings["pins"]; fold them back onto the chat.
+    chat.pinned = list(ctx.settings.get("pins", chat.pinned))[:PINS_CAP]
+
     message = Message("assistant", reply, tools=used_tools)
-    chat.messages.append(message)
-    save(chat)
-    return message
-
-
-async def _send_moa(
-    chat: Chat,
-    text: str,
-    *,
-    model: str,
-    engine: Engine,
-    context_window: int,
-    max_output_tokens: int,
-    on_text: Callable[[str], None] | None = None,
-    on_event: Callable[[str, dict], Awaitable[None]] | None = None,
-) -> Message:
-    """A turn answered by a mixture: references in parallel, one aggregator.
-
-    Like the hosted engines, no compaction happens here - the references see
-    the same conversation the aggregator does, as it stands. Only the
-    aggregator streams; the cost recorded on the message is the whole
-    group's, because that is what the turn actually cost.
-    """
-    if on_event:
-        await on_event("engine", {"engine": "moa", "model": model})
-    messages = _build_messages(chat, [])
-    completion = await moa.chat(
-        engine, model, messages, num_ctx=context_window,
-        num_predict=max_output_tokens, temperature=0.4,
-        on_text=on_text, requested_by=chat.id)
-    message = Message("assistant", completion.text.strip() or "(no reply)",
-                      engine="moa", model=model,
-                      cost=getattr(completion, "moa_cost", 0.0))
     chat.messages.append(message)
     save(chat)
     return message

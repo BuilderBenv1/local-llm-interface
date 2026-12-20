@@ -1,4 +1,4 @@
-"""Command line: run a workflow, list what is available, check the setup."""
+"""Command line: run a workflow, chat in a folder, check the setup."""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +12,7 @@ from forge.library import load_agents
 from forge.harness.graph import WorkflowError, from_dict, load
 from forge.harness.runner import Runner
 from forge.llm import Engine
+from forge.tools.base import ToolContext
 from forge.tools.registry import build_registry
 
 HOME = Path.home() / ".forge"
@@ -33,18 +34,125 @@ async def pick_model(engine: Engine, requested: str | None) -> str:
     if requested:
         if requested in installed:
             return requested
-        matches = [m for m in installed if m.startswith(requested)]
-        if matches:
+        # Imported models carry a registry prefix (hf.co/author/Model-GGUF:Q4),
+        # so a bare name almost never starts the string. Match anywhere in it.
+        low = requested.lower()
+        matches = [m for m in installed
+                   if m.startswith(requested) or low in m.lower()]
+        if len(matches) == 1:
             return matches[0]
+        if matches:
+            raise SystemExit(f"'{requested}' is ambiguous:\n  " +
+                             "\n  ".join(matches))
         raise SystemExit(f"'{requested}' is not installed. Available:\n  " +
                          "\n  ".join(installed))
     # Prefer a mid-sized instruct model over the largest one: on a local box the
     # big model is usually slower than it is better for agent work.
-    for prefix in ("qwen3:8b", "qwen3", "llama3.1", "mistral"):
+    for prefix in ("qwen3:8b", "9b", "qwen3", "8b", "llama3.1", "mistral"):
         for m in installed:
-            if m.startswith(prefix):
+            if prefix.lower() in m.lower():
                 return m
     return installed[0]
+
+
+async def cmd_chat(args: argparse.Namespace) -> int:
+    """Talk to a model in a folder, with tools, on a leash."""
+    from forge import chat as chatmod
+
+    engine = Engine()
+    if not await engine.available():
+        print(f"{RED}Ollama is not running.{RESET} Start it and try again.")
+        return 1
+    try:
+        model = await pick_model(engine, args.model)
+    except SystemExit as e:
+        print(f"{RED}{e}{RESET}")
+        await engine.aclose()
+        return 1
+
+    c = chatmod.new_chat(model=model, think=args.think)
+    try:
+        workspace = chatmod.set_workspace(c, args.workspace or str(Path.cwd()))
+    except ValueError as e:
+        print(f"{RED}{e}{RESET}")
+        await engine.aclose()
+        return 1
+    chatmod.save(c)
+
+    # Built once and reused. The read-before-edit tracker lives on the registry,
+    # and a tracker that resets every turn makes every edit cost an extra read.
+    registry = build_registry(workspace, shell=args.shell,
+                              allow_overwrite=args.overwrite)
+    names = ([n.strip() for n in args.tools.split(",") if n.strip()]
+             if args.tools else
+             ["read_file", "search", "write_file", "edit_file", "list_files",
+              "run_command", "http_request", "remember"])
+    tools = registry.subset(names)
+    ctx = ToolContext(workspace=workspace, run_id=c.id)
+
+    print()
+    print(f"{BOLD}chat{RESET} {DIM}{model} · {workspace}{RESET}")
+    print(f"{DIM}tools: {', '.join(t.spec.name for t in tools)}{RESET}")
+    print(f"{DIM}/pins  /forget <n>  /quit{RESET}\n")
+
+    while True:
+        try:
+            line = input(f"{CYAN}you{RESET} ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+        if line in ("/quit", "/exit", "/q"):
+            break
+        if line == "/pins":
+            if not c.pinned:
+                print(f"  {DIM}nothing pinned{RESET}")
+            for i, p in enumerate(c.pinned, 1):
+                print(f"  {DIM}{i}. {p}{RESET}")
+            continue
+        if line.startswith("/forget"):
+            _, _, num = line.partition(" ")
+            try:
+                print(f"  {DIM}forgot: {c.pinned.pop(int(num) - 1)}{RESET}")
+            except (ValueError, IndexError):
+                print(f"  {DIM}usage: /forget <number>{RESET}")
+            continue
+
+        def on_text(t: str) -> None:
+            sys.stdout.write(t)
+            sys.stdout.flush()
+
+        async def on_event(kind: str, data: dict) -> None:
+            if kind == "tool.start":
+                preview = ", ".join(f"{k}={str(v)[:50]}"
+                                    for k, v in
+                                    list(data.get("args", {}).items())[:2])
+                print(f"\n  {CYAN}⚙ {data['tool']}{RESET} {DIM}{preview}{RESET}")
+            elif kind == "tool.done":
+                mark = (f"{GREEN}ok{RESET}" if data.get("ok")
+                        else f"{RED}{data.get('error', 'failed')}{RESET}")
+                print(f"    {mark}")
+            elif kind == "text.reset":
+                print(f"\r{' ' * 70}\r", end="")
+            elif kind == "compacting":
+                print(f"\n  {YELLOW}compacted to {data.get('turns')} turns{RESET}")
+            elif kind == "pin":
+                print(f"  {YELLOW}pinned: {data.get('fact')}{RESET}")
+
+        print()
+        try:
+            await chatmod.send(c, line, engine, tools, ctx, model=model,
+                               context_window=args.context,
+                               max_tool_calls=args.max_tool_calls,
+                               on_text=on_text, on_event=on_event)
+        except Exception as e:                                  # noqa: BLE001
+            print(f"\n{RED}{e}{RESET}")
+        print("\n")
+
+    await engine.aclose()
+    print(f"{DIM}chat {c.id} · workspace {workspace}{RESET}")
+    return 0
 
 
 async def cmd_run(args: argparse.Namespace) -> int:
@@ -133,6 +241,12 @@ async def _print_events(queue: asyncio.Queue) -> None:
             sys.stdout.write(data["t"])
             sys.stdout.flush()
             streaming = True
+        elif kind == "node.text.reset":
+            # That turn was a tool call, not output. The model has already
+            # streamed the fenced block; blank the line before the call prints.
+            if streaming:
+                print(f"\r{' ' * 70}\r", end="")
+            streaming = False
         elif kind == "tool.start":
             if streaming:
                 print()
@@ -201,6 +315,97 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+async def cmd_mcp(args: argparse.Namespace) -> int:
+    """Register and inspect MCP servers."""
+    from forge import mcp as mcpmod
+
+    if args.action == "list":
+        servers = mcpmod.load_servers()
+        if not servers:
+            print(f"{DIM}No servers. Add one: forge mcp add github --command npx "
+                  f"--arg -y --arg @modelcontextprotocol/server-github{RESET}")
+            return 0
+        for s in servers.values():
+            state = GREEN + "on" if s.enabled else DIM + "off"
+            print(f"  {state}{RESET} {BOLD}{s.name}{RESET} {DIM}"
+                  f"{s.command} {' '.join(s.args)}{RESET}"
+                  f"{'  ' + RED + s.problem if s.problem else ''}")
+        return 0
+
+    if args.action == "add":
+        if not args.name:
+            print(f"{RED}Give the server a name.{RESET}")
+            return 1
+        servers = mcpmod.load_servers()
+        if args.name in servers:
+            print(f"{RED}'{args.name}' already exists.{RESET}")
+            return 1
+        servers[args.name] = mcpmod.Server(
+            name=args.name, command=args.command or "",
+            args=list(args.arg or []))
+        mcpmod.save_servers(servers)
+        if not args.command:
+            print(f"{YELLOW}Saved with no command. Set one before using it.{RESET}")
+            return 1
+        try:
+            found = await mcpmod.discover(args.name)
+        except Exception as e:                                  # noqa: BLE001
+            print(f"{YELLOW}Added, but it would not start: {e}{RESET}")
+            return 1
+        print(f"{GREEN}{args.name}{RESET}: {len(found)} tools")
+        for t in found:
+            print(f"  {DIM}{args.name}.{t.get('name')}{RESET}")
+        return 0
+
+    if args.action == "remove":
+        servers = mcpmod.load_servers()
+        if args.name not in servers:
+            print(f"{RED}No server called '{args.name}'.{RESET}")
+            return 1
+        del servers[args.name]
+        mcpmod.save_servers(servers)
+        print(f"Removed {args.name}.")
+        return 0
+
+    if args.action == "tools":
+        if not args.name:
+            print(f"{RED}Name the server.{RESET}")
+            return 1
+        try:
+            found = await mcpmod.discover(args.name)
+        except Exception as e:                                  # noqa: BLE001
+            print(f"{RED}{e}{RESET}")
+            return 1
+        for t in found:
+            print(f"  {BOLD}{args.name}.{t.get('name')}{RESET} "
+                  f"{DIM}{str(t.get('description', ''))[:80]}{RESET}")
+        return 0
+
+    if args.action == "secret":
+        if not args.name:
+            print(f"{RED}Name the secret.{RESET}")
+            return 1
+        import getpass
+        value = getpass.getpass(f"{args.name}: ")
+        try:
+            import keyring
+            keyring.set_password("forge", args.name, value)
+            where = "the OS keychain"
+        except Exception:                                       # noqa: BLE001
+            path = HOME / "secrets.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:                                   # noqa: BLE001
+                data = {}
+            data[args.name] = value
+            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            where = str(path)
+        print(f"{GREEN}Stored{RESET} {args.name} in {where}.")
+        return 0
+    return 1
+
+
 async def cmd_routing(args: argparse.Namespace) -> int:
     """Seed, inspect and interrogate the capability router."""
     from forge.routing import (NoEligibleEngine, Router, RoutingStore,
@@ -229,71 +434,12 @@ async def cmd_routing(args: argparse.Namespace) -> int:
         if not rows:
             print(f"{DIM}No engines registered. Run: forge routing seed{RESET}")
             return 0
-        patches = store.override_patches()
         for r in rows:
             mark = {"enabled": GREEN + "●", "disabled": YELLOW + "●",
                     "deprecated": DIM + "●"}[r.status] + RESET
-            patched = (f" · {YELLOW}overridden:{RESET}{DIM} "
-                       + ", ".join(sorted(patches[r.engine_id]))
-                       if r.engine_id in patches else "")
             print(f"  {mark} {BOLD}{r.engine_id}{RESET}  "
                   f"{DIM}{r.adapter} · ctx {r.context_window:,} · {r.status}"
-                  f"{' → ' + r.replaced_by if r.replaced_by else ''}"
-                  f"{patched}{RESET}")
-        return 0
-
-    if args.action == "override":
-        if not args.engine:
-            print(f"{RED}--engine names the engine to patch.{RESET}")
-            return 1
-        if args.clear:
-            try:
-                store.clear_override(args.engine)
-            except KeyError as e:
-                print(f"{RED}{e.args[0]}{RESET}")
-                return 1
-            print(f"Cleared. '{args.engine}' is back on discovered metadata.")
-            return 0
-        int_fields = {"context_window", "max_output_tokens",
-                      "supports_tools", "supports_thinking"}
-        fields: dict = {}
-        for pair in args.set or []:
-            key, eq, value = pair.partition("=")
-            key = key.strip()
-            if not eq or not value.strip():
-                print(f"{RED}--set takes field=value, got '{pair}'.{RESET}")
-                return 1
-            value = value.strip()
-            if key in int_fields:
-                fields[key] = int({"true": 1, "false": 0}.get(value.lower(),
-                                                              value))
-            else:
-                fields[key] = float(value)
-        try:
-            store.set_override(args.engine, note=args.note, **fields)
-        except ValueError as e:
-            print(f"{RED}{e.args[0]}{RESET}")
-            return 1
-        patch = store.override_patches().get(args.engine, {})
-        shown = ", ".join(f"{k}={v}" for k, v in sorted(patch.items()))
-        print(f"{GREEN}Override saved.{RESET} {args.engine}: {shown}")
-        print(f"{DIM}Applied last, on every read - a re-seed cannot undo it. "
-              f"'forge routing override --engine {args.engine} --clear' "
-              f"removes it.{RESET}")
-        return 0
-
-    if args.action == "overrides":
-        rows = store.overrides()
-        if not rows:
-            print(f"{DIM}No overrides. 'forge routing override --engine <id> "
-                  f"--set field=value' creates one.{RESET}")
-            return 0
-        from forge.routing.store import OVERRIDABLE
-        for r in rows:
-            shown = ", ".join(f"{k}={r[k]}" for k in sorted(OVERRIDABLE)
-                              if r[k] is not None)
-            note = f" · {r['note']}" if r["note"] else ""
-            print(f"  {BOLD}{r['engine_id']}{RESET}  {DIM}{shown}{note}{RESET}")
+                  f"{' → ' + r.replaced_by if r.replaced_by else ''}{RESET}")
         return 0
 
     if args.action == "explain":
@@ -450,295 +596,6 @@ async def cmd_routing(args: argparse.Namespace) -> int:
     return 1
 
 
-def cmd_approvals(args: argparse.Namespace) -> int:
-    """Pending agent writes to protected material: list, inspect, decide."""
-    from forge.approvals import ApprovalStore
-    store = ApprovalStore(args.db or None)
-    try:
-        if args.action == "list":
-            rows = store.pending()
-            if not rows:
-                print(f"{DIM}Nothing is waiting for approval.{RESET}")
-                return 0
-            for r in rows:
-                print(f"  {BOLD}{r['write_id']}{RESET}  {r['display_path']}\n"
-                      f"    {DIM}{r['reason']} · {r['tool']} · "
-                      f"by {r['requested_by'] or '?'} · {r['created_at']}{RESET}")
-            print(f"\n{DIM}forge approvals show|approve|reject --id <id>{RESET}")
-            return 0
-
-        if not args.id:
-            print(f"{RED}--id names the pending write.{RESET}")
-            return 1
-
-        if args.action == "show":
-            row = store.get(args.id)
-            if row is None:
-                print(f"{RED}No pending write '{args.id}'.{RESET}")
-                return 1
-            print(f"{BOLD}{row['display_path']}{RESET}  "
-                  f"{DIM}{row['reason']} · {row['status']}{RESET}\n")
-            print(row["diff"] or "(new file - no diff)")
-            return 0
-
-        try:
-            if args.action == "approve":
-                target = store.approve(args.id, decided_by="cli",
-                                       note=args.note)
-                print(f"{GREEN}Applied.{RESET} {target}")
-            else:
-                store.reject(args.id, decided_by="cli", note=args.note)
-                print("Rejected. The file was never changed.")
-        except KeyError as e:
-            print(f"{RED}{e.args[0]}{RESET}")
-            return 1
-        return 0
-    finally:
-        store.close()
-
-
-async def cmd_jobs(args: argparse.Namespace) -> int:
-    """Scheduled jobs: define, inspect, run and tick."""
-    from forge import jobs as jobsmod
-    store = jobsmod.JobStore(args.db or None)
-    try:
-        if args.action == "add":
-            if not args.workflow:
-                print(f"{RED}--workflow names the workflow to schedule.{RESET}")
-                return 1
-            inputs = {}
-            for pair in args.input or []:
-                key, _, value = pair.partition("=")
-                inputs[key.strip()] = value.strip()
-            try:
-                job_id = store.add(
-                    name=args.name or args.workflow,
-                    workflow_id=args.workflow, inputs=inputs,
-                    model=args.model or "",
-                    every_seconds=(jobsmod.parse_every(args.every)
-                                   if args.every else None),
-                    at_time=args.at or None,
-                    continuity=args.continuity, monitor=args.monitor)
-            except ValueError as e:
-                print(f"{RED}{e.args[0]}{RESET}")
-                return 1
-            schedule = args.every or f"daily at {args.at}"
-            print(f"{GREEN}Scheduled.{RESET} {args.name or args.workflow} "
-                  f"every {schedule} · id {job_id}")
-            return 0
-
-        if args.action == "list":
-            rows = store.jobs()
-            if not rows:
-                print(f"{DIM}No jobs. 'forge jobs add --workflow <id> "
-                      f"--every 30m' schedules one.{RESET}")
-                return 0
-            for j in rows:
-                mark = GREEN + "●" if j["enabled"] else DIM + "●"
-                schedule = (f"every {j['every_seconds']}s"
-                            if j["every_seconds"] else f"daily {j['at_time']}")
-                flags = "".join([" continuity" if j["continuity"] else "",
-                                 " monitor" if j["monitor"] else ""])
-                recent = store.runs(j["job_id"], limit=1)
-                last = f" · last {recent[0]['status']}" if recent else ""
-                print(f"  {mark}{RESET} {BOLD}{j['name']}{RESET}  "
-                      f"{DIM}{j['workflow_id']} · {schedule}{flags}{last} · "
-                      f"id {j['job_id']}{RESET}")
-            return 0
-
-        if args.action == "tick":
-            # One pass over whatever is due - the headless scheduler, for
-            # machines that run Forge from cron rather than the server.
-            due = store.due()
-            if not due:
-                print(f"{DIM}Nothing is due.{RESET}")
-                return 0
-            engine = Engine()
-            try:
-                for job in due:
-                    store.claim(job["job_id"])
-                    try:
-                        result = await jobsmod.execute(store, job, engine)
-                        print(f"  {job['name']}: {result['status']}")
-                    except Exception as e:                  # noqa: BLE001
-                        run_row = store.start_run(job["job_id"], "")
-                        store.finish_run(run_row, status="failed",
-                                         error=str(e))
-                        print(f"  {RED}{job['name']}: {e}{RESET}")
-            finally:
-                await engine.aclose()
-            return 0
-
-        if not args.id:
-            print(f"{RED}--id names the job.{RESET}")
-            return 1
-
-        if args.action == "show":
-            job = store.get(args.id)
-            if job is None:
-                print(f"{RED}No job '{args.id}'.{RESET}")
-                return 1
-            print(f"\n{BOLD}{job['name']}{RESET}  {DIM}{job['workflow_id']}"
-                  f"{RESET}\n{DIM}memory:{RESET} {job['memory']}")
-            if job["notepad"]:
-                print(f"{DIM}notepad:{RESET}\n{job['notepad'].rstrip()}")
-            for r in store.runs(args.id, limit=8):
-                colour = {"done": GREEN, "no_change": DIM,
-                          "failed": RED}.get(r["status"], YELLOW)
-                extra = f" · {r['error']}" if r["error"] else ""
-                print(f"  {colour}{r['status']:<10}{RESET} "
-                      f"{DIM}{r['started_at']}{extra}{RESET}")
-            return 0
-
-        if args.action == "run":
-            job = store.get(args.id)
-            if job is None:
-                print(f"{RED}No job '{args.id}'.{RESET}")
-                return 1
-            engine = Engine()
-            try:
-                result = await jobsmod.execute(store, job, engine)
-            finally:
-                await engine.aclose()
-            colour = {"done": GREEN, "no_change": DIM}.get(result["status"], RED)
-            print(f"{colour}{result['status']}{RESET}  "
-                  f"{DIM}run {result['run_id']}{RESET}")
-            if result["final_output"]:
-                print(result["final_output"][:2000])
-            return 0 if result["status"] in ("done", "no_change") else 1
-
-        if args.action == "enable":
-            store.set_enabled(args.id, True)
-            print("Enabled.")
-            return 0
-        if args.action == "disable":
-            store.set_enabled(args.id, False)
-            print("Disabled. The definition and history are kept.")
-            return 0
-        if args.action == "remove":
-            store.remove(args.id)
-            print("Removed. Run history is kept.")
-            return 0
-        return 1
-    except KeyError as e:
-        print(f"{RED}{e.args[0]}{RESET}")
-        return 1
-    finally:
-        store.close()
-
-
-def cmd_moa(args: argparse.Namespace) -> int:
-    """Mixture-of-Agents virtual engines: define, inspect, cost."""
-    import json as _json
-
-    from forge import moa as moamod
-    from forge.routing import RoutingStore
-    store = RoutingStore(args.db) if args.db else RoutingStore()
-    try:
-        if args.action == "add":
-            refs = [r.strip() for r in (args.references or "").split(",")
-                    if r.strip()]
-            template = (Path(args.template).read_text(encoding="utf-8")
-                        if args.template else moamod.DEFAULT_TEMPLATE)
-            try:
-                store.add_moa(args.name, reference_models=refs,
-                              aggregator=args.aggregator, template=template,
-                              max_parallel=args.max_parallel)
-            except ValueError as e:
-                print(f"{RED}{e.args[0]}{RESET}")
-                return 1
-            print(f"{GREEN}Saved.{RESET} 'moa:{args.name}' joins the fleet "
-                  f"at the next seed: forge routing seed")
-            return 0
-
-        if args.action == "list":
-            configs = store.moa_configs()
-            if not configs:
-                print(f"{DIM}No mixtures. 'forge moa add --name default "
-                      f"--references a,b --aggregator m' defines one.{RESET}")
-                return 0
-            for c in configs:
-                refs = ", ".join(_json.loads(c["reference_models"]))
-                print(f"  {BOLD}moa:{c['name']}{RESET}\n"
-                      f"    {DIM}references {refs}\n"
-                      f"    aggregator {c['aggregator']} · "
-                      f"fan-out {c['max_parallel']}{RESET}")
-            return 0
-
-        if args.action == "remove":
-            try:
-                store.remove_moa(args.name)
-            except KeyError as e:
-                print(f"{RED}{e.args[0]}{RESET}")
-                return 1
-            print("Removed. The engine row is disabled at the next seed; "
-                  "its call log is kept.")
-            return 0
-
-        if args.action == "calls":
-            rows = store.moa_calls(
-                moa=f"moa:{args.name}" if args.name else None,
-                limit=args.limit)
-            if not rows:
-                print(f"{DIM}No mixture calls logged yet.{RESET}")
-                return 0
-            groups: dict[str, list] = {}
-            for r in rows:
-                groups.setdefault(r["group_id"], []).append(r)
-            for calls in groups.values():
-                calls = sorted(calls, key=lambda c: c["role"] == "aggregator")
-                cost = sum(c["cost"] or 0.0 for c in calls)
-                out = sum(c["tokens_out"] or 0 for c in calls)
-                head = calls[0]
-                print(f"\n{BOLD}{head['moa']}{RESET}  "
-                      f"{DIM}{head['created_at']} · {out:,} tokens out · "
-                      f"${cost:.4f} · by {head['requested_by'] or '?'}{RESET}")
-                for c in calls:
-                    mark = GREEN + "✓" if c["ok"] else RED + "✗"
-                    price = f" · ${c['cost']:.4f}" if c["cost"] else ""
-                    err = f" · {c['error']}" if c["error"] else ""
-                    print(f"  {mark}{RESET} {c['role']:<10} {c['model']:<28} "
-                          f"{DIM}{c['tokens_out'] or 0:>6} out · "
-                          f"{(c['latency_ms'] or 0):>7.0f}ms{price}{err}"
-                          f"{RESET}")
-            return 0
-        return 1
-    finally:
-        store.close()
-
-
-def cmd_peers(args: argparse.Namespace) -> int:
-    """Cross-agent message threads, read-only."""
-    from forge.peers import PeerStore
-    store = PeerStore(args.db or None)
-    try:
-        if not args.agent:
-            rows = store.handles()
-            if not rows:
-                print(f"{DIM}No peer messages yet.{RESET}")
-                return 0
-            for r in rows:
-                waiting = (f" · {YELLOW}{r['waiting']} waiting{RESET}"
-                           if r["waiting"] else "")
-                print(f"  {BOLD}{r['agent']}{RESET}  "
-                      f"{DIM}{r['messages']} messages{RESET}{waiting}")
-            print(f"\n{DIM}forge peers <agent> shows a thread.{RESET}")
-            return 0
-        rows = store.thread(args.agent)
-        if not rows:
-            print(f"{DIM}No messages involve '{args.agent}'.{RESET}")
-            return 0
-        for m in rows:
-            arrow = (f"{m['from_agent']} → {m['to_agent']}")
-            reply = f" (re {m['in_reply_to']})" if m["in_reply_to"] else ""
-            mark = "" if m["delivered_at"] else f" {YELLOW}undelivered{RESET}"
-            print(f"  {DIM}{m['created_at']}{RESET} {BOLD}{arrow}{RESET}"
-                  f"{reply}{mark}\n    {m['body']}")
-        return 0
-    finally:
-        store.close()
-
-
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
         wf = load(args.workflow)
@@ -758,10 +615,29 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--input", "-i", action="append", metavar="KEY=VALUE")
     r.add_argument("--model", "-m")
     r.add_argument("--workspace", "-w")
-    r.add_argument("--context", "-c", type=int, default=16384)
+    r.add_argument("--context", "-c", type=int, default=65536)
+
+    ch = sub.add_parser("chat", help="Talk to a model, with tools, in a folder.")
+    ch.add_argument("--workspace", "-w", default="",
+                    help="Folder to work in. Defaults to the current one.")
+    ch.add_argument("--model", "-m")
+    ch.add_argument("--context", "-c", type=int, default=65536)
+    ch.add_argument("--max-tool-calls", type=int, default=12)
+    ch.add_argument("--shell", action="store_true",
+                    help="Allow pipes and redirection.")
+    ch.add_argument("--overwrite", action="store_true",
+                    help="Let write_file replace existing files.")
+    ch.add_argument("--tools", default="", help="Comma-separated tool names.")
+    ch.add_argument("--think", action="store_true")
 
     sub.add_parser("check", help="Check Ollama, models, agents and tools.")
     sub.add_parser("list", help="List workflows in ./workflows.")
+
+    mp = sub.add_parser("mcp", help="Register and inspect MCP servers.")
+    mp.add_argument("action", choices=["list", "add", "remove", "tools", "secret"])
+    mp.add_argument("name", nargs="?", default="")
+    mp.add_argument("--command", default="")
+    mp.add_argument("--arg", action="append")
 
     v = sub.add_parser("validate", help="Check a workflow file for problems.")
     v.add_argument("workflow")
@@ -772,13 +648,7 @@ def main(argv: list[str] | None = None) -> int:
     rt.add_argument("action", choices=[
         "seed", "engines", "explain", "failures",
         "gaps", "discover", "rejections", "stage", "bench",
-        "proposals", "approve", "decline", "discard",
-        "override", "overrides"])
-    rt.add_argument("--engine", default="", help="engine id to patch")
-    rt.add_argument("--set", action="append", metavar="FIELD=VALUE",
-                    help="metadata field to override (repeatable)")
-    rt.add_argument("--clear", action="store_true",
-                    help="remove the override for --engine")
+        "proposals", "approve", "decline", "discard"])
     rt.add_argument("--task-type", default="general")
     rt.add_argument("--complexity", default="medium",
                     help="low, medium, high, or a number 0..1")
@@ -792,74 +662,21 @@ def main(argv: list[str] | None = None) -> int:
     rt.add_argument("--note", default="", help="reviewer note on a decision")
     rt.add_argument("--db", default="", help="alternate routing database path")
 
-    jb = sub.add_parser("jobs", help="Scheduled workflow runs that learn "
-                                     "between runs.")
-    jb.add_argument("action", choices=["add", "list", "show", "run", "tick",
-                                       "enable", "disable", "remove"])
-    jb.add_argument("--workflow", default="", help="workflow id to schedule")
-    jb.add_argument("--name", default="", help="job name")
-    jb.add_argument("--every", default="", help="interval: 45s, 30m, 2h, 1d")
-    jb.add_argument("--at", default="", help="daily time, HH:MM local")
-    jb.add_argument("--input", "-i", action="append", metavar="KEY=VALUE")
-    jb.add_argument("--model", "-m", default="",
-                    help="model, 'auto' for capability routing")
-    jb.add_argument("--continuity", action="store_true",
-                    help="inject the previous run's final output")
-    jb.add_argument("--monitor", action="store_true",
-                    help="skip the LLM when the observed input is unchanged")
-    jb.add_argument("--id", default="", help="job id")
-    jb.add_argument("--db", default="", help="alternate state database path")
-
-    mo = sub.add_parser("moa", help="Mixture-of-Agents virtual engines.")
-    mo.add_argument("action", choices=["add", "list", "remove", "calls"])
-    mo.add_argument("--name", default="", help="mixture name (engine is "
-                                               "moa:<name>)")
-    mo.add_argument("--references", default="",
-                    help="comma-separated reference models")
-    mo.add_argument("--aggregator", default="",
-                    help="the model that synthesises the answer")
-    mo.add_argument("--template", default="",
-                    help="file with a custom aggregation template "
-                         "(must contain {candidates})")
-    mo.add_argument("--max-parallel", type=int, default=3,
-                    help="reference fan-out bound")
-    mo.add_argument("--limit", type=int, default=60,
-                    help="rows for the calls listing")
-    mo.add_argument("--db", default="", help="alternate routing database path")
-
-    pe = sub.add_parser("peers", help="Cross-agent message threads, "
-                                      "read-only.")
-    pe.add_argument("agent", nargs="?", default="",
-                    help="agent handle whose thread to show")
-    pe.add_argument("--db", default="", help="alternate state database path")
-
-    ap = sub.add_parser("approvals",
-                        help="Agent writes to protected files, held for you.")
-    ap.add_argument("action", nargs="?", default="list",
-                    choices=["list", "show", "approve", "reject"])
-    ap.add_argument("--id", default="", help="pending write id")
-    ap.add_argument("--note", default="", help="note on the decision")
-    ap.add_argument("--db", default="", help="alternate state database path")
-
     args = parser.parse_args(argv)
     if args.command == "run":
         return asyncio.run(cmd_run(args))
+    if args.command == "chat":
+        return asyncio.run(cmd_chat(args))
     if args.command == "check":
         return asyncio.run(cmd_check(args))
     if args.command == "list":
         return cmd_list(args)
+    if args.command == "mcp":
+        return asyncio.run(cmd_mcp(args))
     if args.command == "validate":
         return cmd_validate(args)
     if args.command == "routing":
         return asyncio.run(cmd_routing(args))
-    if args.command == "jobs":
-        return asyncio.run(cmd_jobs(args))
-    if args.command == "moa":
-        return cmd_moa(args)
-    if args.command == "peers":
-        return cmd_peers(args)
-    if args.command == "approvals":
-        return cmd_approvals(args)
     return 1
 
 
