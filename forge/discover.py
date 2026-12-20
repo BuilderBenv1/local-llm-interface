@@ -83,12 +83,30 @@ ANSWER = re.compile(
     r"USE:\s*(?P<use>.*?)\s*(?:\n|$).*?FIT:\s*(?P<fit>yes|no|maybe)\b.*?WHY:\s*(?P<why>.*)",
     re.I | re.S)
 
+# A judge that echoes the template back answers in exactly the right shape and
+# fills nothing in, so the pattern above is satisfied and a model described as
+# "<one sentence on what this model is actually good at>" sorts to the top of
+# the list on a FIT line it never thought about. An angle-bracketed run of
+# words in a field meant to hold prose is that, and nothing else.
+TEMPLATE_ECHO = re.compile(r"<[A-Za-z][^>]{2,}>")
+ECHO_NOTE = ("The judge returned the answer template with its placeholders "
+             "unfilled, so it expressed no opinion about this model.")
+
+# Pipelines that are not language models at all. A GGUF diffusion model is a
+# ComfyUI artefact: the text encoder and VAE it needs are not in the file, and
+# `ollama pull` cannot load it, so it can never be installed from here however
+# a judge rates it. Note what is deliberately absent - image-text-to-text is a
+# vision-language model, which is a language model, and belongs in the list.
+NOT_A_LANGUAGE_MODEL = {"text-to-image", "image-to-image",
+                        "unconditional-image-generation"}
+
 
 @dataclass
 class Verdict:
     id: str
     use: str = ""
-    fit: str = "unknown"           # yes | no | maybe | unknown | too big
+    # yes | no | maybe | unknown | installed | too big | wrong kind
+    fit: str = "unknown"
     why: str = ""
     judged_by: str = ""            # which engine formed the opinion
     at: float = 0.0
@@ -129,24 +147,50 @@ def _parse(text: str) -> tuple[str, str, str]:
         # useful; keep its first line rather than throwing the turn away.
         first = (text or "").strip().splitlines()
         return ((first[0][:200] if first else ""), "unknown", "")
-    return (m.group("use").strip()[:240],
-            m.group("fit").strip().lower(),
-            " ".join(m.group("why").split())[:240])
+    use = m.group("use").strip()[:240]
+    why = " ".join(m.group("why").split())[:240]
+    if TEMPLATE_ECHO.search(use) or TEMPLATE_ECHO.search(why):
+        return ("", "unknown", ECHO_NOTE)
+    return (use, m.group("fit").strip().lower(), why)
 
 
-def _question(entry: dict, card: str, who: str) -> str:
+def _not_a_language_model(entry: dict) -> bool:
+    """Whether this repo holds something other than a language model.
+
+    The pipeline the repo declares is the answer where it gives one; the tag
+    list is the same claim said twice and covers the repos that do not.
+    """
+    if (entry.get("pipeline_tag") or "").lower() in NOT_A_LANGUAGE_MODEL:
+        return True
+    return bool(NOT_A_LANGUAGE_MODEL
+                & {t.lower() for t in entry.get("tags") or []})
+
+
+def _question(entry: dict, card: hub.Card, who: str) -> str:
     quants = ", ".join(f"{q['label']} {q['size_gb']}GB" for q in entry["quants"][:6])
     pick = entry.get("pick") or {}
+    # What a repo is a quantisation *of* is the one fact separating a new model
+    # from the same weights under another name, and it is not reliably in the
+    # repo name: one scan returned three builds of a base already installed,
+    # under names sharing not a word with it. The card's front matter has it.
+    lineage = ""
+    if card.base_model:
+        lineage = (
+            f"Quantisation of: {', '.join(card.base_model[:4])}\n"
+            "If that base model is one of the installed models above, this "
+            "repo is those same weights at a different size - judge it on "
+            "whether the quantisation is the improvement, not the model.\n")
     return (
         f"{who}\n\n"
         f"## The model\n\n"
         f"Name: {entry['id']}\n"
         f"Parameters: {entry.get('params') or 'not stated'}\n"
+        f"{lineage}"
         f"Quantisations: {quants or 'unknown'}\n"
         f"Would run here as: {pick.get('label', 'does not fit')} "
         f"({pick.get('size_gb', '?')}GB)\n"
         f"Downloads: {entry['downloads']:,}   Likes: {entry['likes']}\n\n"
-        f"## Its model card\n\n{card[:2200] or '(no card published)'}\n")
+        f"## Its model card\n\n{card.text[:2200] or '(no card published)'}\n")
 
 
 async def _judge_local(engine: Engine, model: str, question: str) -> str:
@@ -218,6 +262,25 @@ async def scan(
 
     entries = [c.to_dict(hw) for c in candidates]
     entries = [e for e in entries if e["quants"]]
+    # Nothing that is not a language model reaches a judge. Asked about a
+    # diffusion model a judge answers the question it was given - is this any
+    # good, does it fill a gap - and can return a well-reasoned yes for a file
+    # `ollama pull` will not load.
+    wrong_kind = [e for e in entries if _not_a_language_model(e)]
+    entries = [e for e in entries if not _not_a_language_model(e)]
+    for e in wrong_kind:
+        kind = e.get("pipeline_tag") or "image generation"
+        # The quantisations are real and one of them would fit, which is what
+        # makes this worth clearing: left alone, the page offers an Install
+        # button for a file Ollama will refuse.
+        e["pick"] = None
+        e["runnable"] = False
+        e["verdict"] = asdict(Verdict(
+            id=e["id"], fit="wrong kind", judged_by="arithmetic",
+            at=time.time(),
+            why=(f"A {kind} model, not a language model: a ComfyUI artefact "
+                 f"whose text encoder and VAE are not in the file, so "
+                 f"'ollama pull' cannot load it.")))
     if not include_unrunnable:
         # Something that cannot run here needs no opinion; it is reported with
         # the reason and costs nothing to dismiss.
@@ -230,9 +293,11 @@ async def scan(
         smallest = min((q["size_gb"] for q in e["quants"]), default=0)
         e["verdict"] = asdict(Verdict(
             id=e["id"], fit="too big", judged_by="arithmetic", at=time.time(),
-            use="", why=(f"Smallest build is {smallest}GB against "
-                         f"{hw.budget_gb:.1f}GB of usable VRAM, so every token "
-                         f"would cross to system RAM.")))
+            use="", why=(f"Smallest build is {smallest}GB; with the desktop "
+                         f"and this model's KV cache that wants "
+                         f"{smallest + hw.vram_gb - e['budget_gb']:.1f}GB of "
+                         f"a {hw.vram_gb}GB card, so every token would cross "
+                         f"to system RAM.")))
 
     if judge and runnable:
         who = "\n\n".join([
@@ -266,6 +331,10 @@ async def scan(
                         why=f"Could not be judged: {e}", at=time.time()))
                     return
                 use, fit, why = _parse(text)
+                if why == ECHO_NOTE:
+                    # Worth knowing whether this is one weak judge every time
+                    # or an occasional lapse, so it is named, not swallowed.
+                    say("echo", id=entry["id"], judge=judge)
                 entry["verdict"] = asdict(Verdict(
                     id=entry["id"], use=use, fit=fit, why=why,
                     judged_by=judge, at=time.time()))
@@ -278,8 +347,8 @@ async def scan(
                 id=entry["id"], fit="unknown", judged_by="none", at=time.time())))
 
     order = {"yes": 0, "maybe": 1, "unknown": 2, "installed": 3,
-             "no": 4, "too big": 5}
-    result.models = sorted(runnable + rejected,
+             "no": 4, "too big": 5, "wrong kind": 6}
+    result.models = sorted(runnable + rejected + wrong_kind,
                            key=lambda e: (order.get(e["verdict"]["fit"], 9),
                                           -e["downloads"]))
     save(result)

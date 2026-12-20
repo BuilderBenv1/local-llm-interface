@@ -239,6 +239,7 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
 .mode button[aria-pressed=true]{background:var(--amber);color:#140A02;font-weight:600}
 
 .ask{grid-area:main;display:flex;flex-direction:column;min-width:0;overflow:hidden}
+.ask[hidden],.models[hidden]{display:none}
 .thread{flex:1;overflow-y:auto;padding:16px 18px}
 .turn{border-top:1px solid var(--faint);padding:13px 0}
 .turn:first-child{border-top:0}
@@ -301,12 +302,13 @@ dialog::backdrop{background:rgba(5,5,7,.78)}
 .verdict.no{color:var(--dim)}
 .verdict.installed{color:var(--amber);border-color:var(--amber)}
 .verdict.toobig{color:var(--bad);border-color:var(--bad)}
+.verdict.wrongkind{color:var(--dim);border-style:dashed}
 .card p{margin:0 0 5px;font-size:12.5px;color:var(--tx);line-height:1.5}
 .card .why{color:var(--lo)}
 .card .foot{display:flex;align-items:center;gap:10px;margin-top:8px;
             font-family:var(--mono);font-size:10.5px;color:var(--dim)}
-.bar{flex:1;height:3px;background:var(--well);max-width:190px}
-.bar i{display:block;height:100%;background:var(--amber);width:0}
+.card .bar{flex:1;height:3px;background:var(--well);max-width:190px}
+.card .bar i{display:block;height:100%;background:var(--amber);width:0}
 </style>
 </head>
 <body>

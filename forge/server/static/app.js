@@ -243,7 +243,7 @@ function openRun(id) {
   if (S.es) { S.es.close(); S.es = null; }
   clearInterval(S.timer);
   S.run = id; S.nodes.clear(); S.order = [];
-  S.tokensIn = S.tokensOut = 0; S.started = Date.now();
+  S.tokensIn = S.tokensOut = 0; S.started = Date.now(); S.ended = 0;
   document.querySelectorAll('[data-run]').forEach((el) =>
     el.setAttribute('aria-current', String(el.dataset.run === id)));
   $('main').innerHTML = '';
@@ -269,7 +269,7 @@ function setBar() {
   $('barIn').textContent = S.tokensIn.toLocaleString();
   $('barOut').textContent = S.tokensOut.toLocaleString();
   if (S.started) {
-    const s = Math.round((Date.now() - S.started) / 1000);
+    const s = Math.round(((S.ended || Date.now()) - S.started) / 1000);
     $('barTime').textContent = s > 90 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
   }
   $('gauge').style.width = `${Math.min(100, (S.tokensIn / S.ctx) * 100)}%`;
@@ -281,7 +281,7 @@ function handle(ev) {
   switch (ev.kind) {
     case 'run.start': {
       setActive(true);
-      S.started = ev.ts * 1000;
+      S.started = ev.ts * 1000; S.ended = 0;
       const wf = S.workflows.find((w) => w.id === S.workflow);
       $('main').innerHTML = `
         <div class="head"><h1>${esc(d.workflow)}</h1><span class="id">${esc(S.run)}</span></div>
@@ -363,6 +363,7 @@ function handle(ev) {
     }
     case 'run.end': {
       setActive(false);
+      S.ended = ev.ts * 1000;
       S.tokensIn = d.tokens_in ?? S.tokensIn;
       S.tokensOut = d.tokens_out ?? S.tokensOut;
       setBar();
@@ -741,7 +742,7 @@ function renderModels_() {
     const v = m.verdict || {};
     const fit = v.fit || 'unknown';
     const pick = m.pick;
-    const cls = fit === 'too big' ? 'toobig' : esc(fit);
+    const cls = esc(fit).replace(/\s+/g, '');   // 'too big' -> 'toobig'
     return `<div class="card" data-fit="${esc(fit)}">
       <div class="line">
         <span class="verdict ${cls}">${esc(fit)}</span>

@@ -20,8 +20,18 @@ import httpx
 
 API = "https://huggingface.co/api"
 
-# Room for the KV cache, the desktop, and whatever else has the GPU open.
-HEADROOM_GB = 1.6
+# What the desktop, the driver and whatever else has the GPU open want back.
+# This part of the reserve does not move with the model.
+DESKTOP_RESERVE_GB = 1.0
+# The rest of it is the KV cache, which does move with the model: it scales
+# with layers and heads, and a 27B wants several times what a 7B does. One
+# flat figure charged every model the same 1.6GB - about right for a 7B, and
+# roughly a third of what a 27B at 8k actually takes. That is how a 10.35GB
+# build of a 27B came to be reported as fitting a 12GB card, and then didn't.
+# Linear in parameters is crude, since KV really tracks layers x kv_heads,
+# but it lands close enough across the 7B-to-30B range this gets asked about.
+KV_GB_PER_7B_AT_8K = 0.55
+DEFAULT_CONTEXT_K = 8
 
 QUANT = re.compile(r"(IQ\d[_A-Z0-9]*|Q\d[_A-Z0-9]*|BF16|F16|F32)", re.I)
 PART = re.compile(r"-\d{5}-of-\d{5}")
@@ -33,6 +43,16 @@ NOT_A_MODEL = re.compile(r"mmproj|projector|draft|adapter|lora|vocab")
 # companion files sit an order of magnitude below that.
 COMPANION_RATIO = 0.08
 SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*[bB](?![a-zA-Z])")
+# The YAML header of a model card, which is where a repo states its lineage.
+FRONT = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.S)
+
+
+def kv_cache_gb(params_b: float = 0.0,
+                context_k: int = DEFAULT_CONTEXT_K) -> float:
+    """What the KV cache will want, before a single weight is loaded."""
+    if params_b <= 0:
+        params_b = 7.0            # size unknown; charged as a small model
+    return KV_GB_PER_7B_AT_8K * (params_b / 7.0) * (context_k / DEFAULT_CONTEXT_K)
 
 
 @dataclass
@@ -43,7 +63,17 @@ class Hardware:
 
     @property
     def budget_gb(self) -> float:
-        return max(0.0, self.vram_gb - HEADROOM_GB)
+        """The ceiling: what a model could have if it needed no KV cache.
+
+        A display figure and an upper bound. What any particular model may
+        actually occupy is budget_for(), which is always smaller.
+        """
+        return max(0.0, self.vram_gb - DESKTOP_RESERVE_GB)
+
+    def budget_for(self, params_b: float = 0.0,
+                   context_k: int = DEFAULT_CONTEXT_K) -> float:
+        """What the weights may occupy once this model's KV cache is paid for."""
+        return max(0.0, self.budget_gb - kv_cache_gb(params_b, context_k))
 
     def to_dict(self) -> dict:
         return {"gpu": self.gpu, "vram_gb": self.vram_gb,
@@ -92,10 +122,11 @@ class Quant:
     label: str
     size_gb: float
 
-    def verdict(self, hw: Hardware) -> str:
+    def verdict(self, hw: Hardware, params_b: float = 0.0,
+                context_k: int = DEFAULT_CONTEXT_K) -> str:
         if hw.vram_gb <= 0:
             return "unknown"
-        if self.size_gb <= hw.budget_gb:
+        if self.size_gb <= hw.budget_for(params_b, context_k):
             return "fits"                   # entirely on the GPU
         if self.size_gb <= hw.ram_gb * 0.7:
             return "spills"                 # runs, but partly through system RAM
@@ -110,31 +141,54 @@ class Candidate:
     likes: int = 0
     trending: float = 0.0
     updated: str = ""
+    pipeline_tag: str = ""
     tags: list[str] = field(default_factory=list)
     quants: list[Quant] = field(default_factory=list)
 
-    def best(self, hw: Hardware) -> Quant | None:
+    def best(self, hw: Hardware,
+             context_k: int = DEFAULT_CONTEXT_K) -> Quant | None:
         """The largest quantisation that still fits on the GPU.
 
         A bigger quant of a model that fits beats a smaller quant of one that
         does not, so this never reaches for something it would have to spill.
         """
-        fitting = [q for q in self.quants if q.verdict(hw) == "fits"]
+        params_b = self.params_b()
+        fitting = [q for q in self.quants
+                   if q.verdict(hw, params_b, context_k) == "fits"]
         return max(fitting, key=lambda q: q.size_gb) if fitting else None
 
     def params(self) -> str:
         m = SIZE.search(self.id)
         return f"{m.group(1)}B" if m else ""
 
-    def to_dict(self, hw: Hardware) -> dict:
-        pick = self.best(hw)
+    def params_b(self) -> float:
+        """Parameter count in billions, for sizing the KV reserve.
+
+        Taken from the repo name where it says. Where it does not, the largest
+        artefact in the repo is the best proxy available: a 16-bit build runs
+        about two bytes to the parameter, and half its size is close enough to
+        choose a reserve with.
+        """
+        m = SIZE.search(self.id)
+        if m:
+            return float(m.group(1))
+        biggest = max((q.size_gb for q in self.quants), default=0.0)
+        return round(biggest / 2, 1)
+
+    def to_dict(self, hw: Hardware,
+                context_k: int = DEFAULT_CONTEXT_K) -> dict:
+        params_b = self.params_b()
+        pick = self.best(hw, context_k)
         return {
             "id": self.id, "author": self.author, "downloads": self.downloads,
             "likes": self.likes, "trending": self.trending,
             "updated": self.updated, "params": self.params(),
+            "pipeline_tag": self.pipeline_tag,
             "tags": [t for t in self.tags if ":" not in t][:8],
+            "budget_gb": round(hw.budget_for(params_b, context_k), 2),
             "quants": [{"label": q.label, "size_gb": q.size_gb,
-                        "verdict": q.verdict(hw)} for q in self.quants],
+                        "verdict": q.verdict(hw, params_b, context_k)}
+                       for q in self.quants],
             "pick": ({"label": pick.label, "size_gb": pick.size_gb,
                       "pull": f"hf.co/{self.id}:{pick.label}"} if pick else None),
             "runnable": pick is not None,
@@ -173,6 +227,7 @@ async def search(limit: int = 30, query: str = "",
             likes=int(item.get("likes") or 0),
             trending=float(item.get("trendingScore") or 0),
             updated=(item.get("lastModified") or "")[:10],
+            pipeline_tag=item.get("pipeline_tag") or "",
             tags=list(item.get("tags") or []),
         ))
     return out
@@ -218,18 +273,60 @@ async def enrich(candidates: list[Candidate], concurrency: int = 6) -> list[Cand
     return candidates
 
 
-async def card(model_id: str, limit: int = 2600) -> str:
+def front_matter(text: str) -> tuple[dict[str, list[str]], str]:
+    """The card's YAML header, and the prose after it.
+
+    Only flat keys and simple lists are read, which is all a model card puts
+    up there and all that is wanted from it. Every value comes back as a list
+    because base_model is written both ways - one repo per line under the key,
+    or a single repo beside it.
+    """
+    m = FRONT.match(text)
+    if not m:
+        return {}, text
+    fields: dict[str, list[str]] = {}
+    key = ""
+    for line in m.group(1).splitlines():
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        if item.startswith("- ") and key:
+            fields[key].append(item[2:].strip().strip("\"'"))
+        elif ":" in line and not line[:1].isspace():
+            key, _, value = line.partition(":")
+            key = key.strip()
+            value = value.strip().strip("\"'")
+            fields[key] = [value] if value else []
+    return fields, text[m.end():]
+
+
+@dataclass
+class Card:
+    """A model card, read for the two things a judge cannot infer.
+
+    What a repo is a quantisation *of* decides whether it is a new model or
+    the same weights over again, and the pipeline it declares decides whether
+    it is a language model at all.
+    """
+    text: str = ""
+    base_model: list[str] = field(default_factory=list)
+    pipeline_tag: str = ""
+
+
+async def card(model_id: str, limit: int = 2600) -> Card:
     """The README, which is where a model actually says what it is for."""
     url = f"https://huggingface.co/{model_id}/raw/main/README.md"
     try:
         async with httpx.AsyncClient(headers={"User-Agent": "forge/1.0"}) as client:
             r = await client.get(url, timeout=30.0)
             if r.status_code != 200:
-                return ""
+                return Card()
             text = r.text
     except Exception:                                           # noqa: BLE001
-        return ""
-    text = re.sub(r"^---.*?---", "", text, count=1, flags=re.S)    # front matter
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)               # images
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()[:limit]
+        return Card()
+    fields, body = front_matter(text)
+    body = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", body)               # images
+    body = re.sub(r"\n{3,}", "\n\n", body)
+    return Card(text=body.strip()[:limit],
+                base_model=fields.get("base_model", []),
+                pipeline_tag=(fields.get("pipeline_tag") or [""])[0])

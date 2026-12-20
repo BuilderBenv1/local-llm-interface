@@ -9,7 +9,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from forge.hub import COMPANION_RATIO, Candidate, Hardware, Quant, quant_of  # noqa: E402
+from forge.hub import (COMPANION_RATIO, Candidate, Hardware, Quant,  # noqa: E402
+                       front_matter, kv_cache_gb, quant_of)
 
 fails = []
 
@@ -71,19 +72,65 @@ check("parts summed, not counted", [(q.label, q.size_gb) for q in split],
 
 print("\nfit against the card")
 hw = Hardware(vram_gb=12.0, ram_gb=31.6, gpu="test")
-check("usable budget", hw.budget_gb, 10.4)
-check("comfortably under", Quant("f", "Q4", 9.8).verdict(hw), "fits")
-check("just over VRAM", Quant("f", "Q4", 10.9).verdict(hw), "spills")
-check("beyond RAM too", Quant("f", "Q8", 29.05).verdict(hw), "too big")
+check("ceiling, before any KV", hw.budget_gb, 11.0)
+check("comfortably under", Quant("f", "Q4", 9.8).verdict(hw, 7), "fits")
+check("just over VRAM", Quant("f", "Q4", 10.9).verdict(hw, 7), "spills")
+check("beyond RAM too", Quant("f", "Q8", 29.05).verdict(hw, 7), "too big")
+
+# The reserve is not one number. A 27B's KV cache is several times a 7B's, and
+# charging both the same is what let a 10.35GB build of a 27B report as
+# fitting a 12GB card - it needs ~2.1GB of KV before a weight is loaded.
+print("\nreserve scales with the model")
+check("a 7B pays little KV", round(kv_cache_gb(7), 2), 0.55)
+check("a 27B pays four times it", round(kv_cache_gb(27), 2), 2.12)
+check("context costs linearly", round(kv_cache_gb(7, context_k=32), 2), 2.2)
+check("27B budget after KV", round(hw.budget_for(27), 2), 8.88)
+check("the build that lied: 10.35GB of a 27B",
+      Quant("f", "IQ3_XS", 10.35).verdict(hw, 27), "spills")
+check("same build were it a 7B", Quant("f", "IQ3_XS", 10.35).verdict(hw, 7),
+      "fits")
+check("7.21GB ternary 27B still fits",
+      Quant("f", "Q2_0", 7.21).verdict(hw, 27), "fits")
 
 c = Candidate(id="x/Model-27B-GGUF", quants=[
     Quant("a", "IQ2_XXS", 6.2), Quant("b", "Q2_K_XL", 9.83),
     Quant("c", "Q4_K_M", 16.81)])
 best = c.best(hw)
-check("largest that still fits", (best.label, best.size_gb), ("Q2_K_XL", 9.83))
+check("largest that fits a 27B's reserve", (best.label, best.size_gb),
+      ("IQ2_XXS", 6.2))
 check("params read from name", c.params(), "27B")
+check("params as a number", c.params_b(), 27.0)
 check("nothing fits on a small card",
       c.best(Hardware(vram_gb=4.0, ram_gb=8.0)), None)
+
+# A repo that does not say its size in its name still has to be charged for a
+# KV cache, and its largest artefact is the only evidence to hand.
+unnamed = Candidate(id="someone/Mystery-GGUF", quants=[
+    Quant("a", "Q4_K_M", 4.6), Quant("b", "F16", 15.2)])
+check("params guessed from the 16-bit build", unnamed.params_b(), 7.6)
+
+print("\nlineage and kind, from the card front matter")
+fields, body = front_matter(
+    "---\n"
+    "license: apache-2.0\n"
+    "base_model:\n"
+    "  - prism-ml/Ternary-Bonsai-2-27B-gguf\n"
+    "  - Qwen/Qwen3.8-27B\n"
+    "pipeline_tag: text-generation\n"
+    "tags:\n"
+    "- ternary\n"
+    "---\n\n"
+    "# Bonsai 2 27B\n")
+check("base models, list form", fields.get("base_model"),
+      ["prism-ml/Ternary-Bonsai-2-27B-gguf", "Qwen/Qwen3.8-27B"])
+check("pipeline read", fields.get("pipeline_tag"), ["text-generation"])
+check("prose survives", body.strip(), "# Bonsai 2 27B")
+
+flat, _ = front_matter("---\nbase_model: Qwen/Qwen-Image-2.1\n---\n\nbody\n")
+check("base model, scalar form", flat.get("base_model"),
+      ["Qwen/Qwen-Image-2.1"])
+check("no front matter, no loss", front_matter("# Just a readme\n")[1],
+      "# Just a readme\n")
 
 print("\n" + ("FAILED: " + ", ".join(fails) if fails else "OK"))
 sys.exit(1 if fails else 0)
