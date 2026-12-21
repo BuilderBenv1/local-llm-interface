@@ -320,9 +320,18 @@ def _reindent(text: str, old: str, new: str) -> str:
     line ending in `:` such as `Args:` opened a level that pushed all the code
     after it one level too deep. Lines inside a triple-quoted string are
     therefore kept as written, moved only by as much as their opening line
-    moved, and never change the depth. The rest is still re-derived and can
-    still come out wrong: a dedent with no closing keyword, such as a return
-    after an if block, stays inside the block, and the result still parses.
+    moved, and never change the depth.
+
+    A dedent with no closing keyword, such as a return after an if block, used
+    to stay inside the block and still parse, so nothing rejected it. The
+    model's own indentation is now a hint: a line written shallower than the
+    first line at the current depth leaves that depth, as many levels as its
+    indent says. Equal indent is not a dedent, or every sibling statement in a
+    block written at column 0 would be flattened. A block written entirely at
+    column 0 carries no hint, so a dedent inside one still cannot be seen.
+
+    The replacement's trailing newline is kept as given. Dropping it merged
+    the edit into the following line or ate a blank line.
     """
     at = text.find(old)
     line_start = text.rfind("\n", 0, at) + 1
@@ -339,6 +348,7 @@ def _reindent(text: str, old: str, new: str) -> str:
     depth = 0
     quote = ""          # the delimiter of the multi-line string we are inside
     shift = 0           # how far that string's opening line was moved
+    levels: list[int] = []  # written indent of the first line at each depth
     for i, ln in enumerate(new.splitlines()):
         body = ln.strip()
         written = len(ln.expandtabs(4)) - len(ln.expandtabs(4).lstrip())
@@ -350,8 +360,22 @@ def _reindent(text: str, old: str, new: str) -> str:
         if not body:
             out.append("")
             continue
-        if body.startswith((")", "]", "}", "else", "elif", "except", "finally")):
+        # Only a depth that already has a line can be left. The first line
+        # after a `:` sets its depth's level, so it never dedents.
+        hinted = False
+        if len(levels) > depth:
+            while depth > 0 and written < levels[depth]:
+                levels.pop()
+                depth -= 1
+                hinted = True
+        # An `else` written at its `if`'s indent was already moved out by the
+        # hint; taking another level off would put it one level too shallow.
+        if (body.startswith((")", "]", "}", "else", "elif", "except", "finally"))
+                and not hinted):
             depth = max(depth - 1, 0)
+            del levels[depth + 1:]
+        if len(levels) <= depth:
+            levels.append(written)
         indent = 0 if (i == 0 and mid) else len(base) + depth * 4
         out.append(" " * indent + body)
         quote = next((q for q in ('"""', "'''") if body.count(q) % 2), "")
@@ -359,7 +383,8 @@ def _reindent(text: str, old: str, new: str) -> str:
             shift = indent - written
         elif body.endswith(":"):
             depth += 1
-    return "\n".join(out)
+    tail = "\n" if new.endswith(("\n", "\r")) else ""
+    return "\n".join(out) + tail
 
 
 def _apply_edit(text: str, old: str, new: str) -> tuple[str | None, str]:

@@ -47,6 +47,29 @@ def main() -> int:
                    '        Args:\n            x: the value\n        """\n'
                    '        return x + 1\n'), out
 
+    # The replacement's trailing newline survives re-indenting, so the blank
+    # line before the next method is not eaten.
+    mode, out = _apply_edit(
+        "class A:\n    def f(self):\n        return 1\n\n    def g(self):\n"
+        "        return 2\n",
+        "    def f(self):\n        return 1\n",
+        "def f(self):\n    return 3\n")
+    assert mode == "re-indented", mode
+    assert out == ("class A:\n    def f(self):\n        return 3\n\n"
+                   "    def g(self):\n        return 2\n"), out
+
+    # A dedent with no keyword leaves the block, as the model's own indent
+    # says; an else at its if's indent is not dedented a second time.
+    mode, out = _apply_edit(
+        "class A:\n    def f(self, x):\n        return x\n",
+        "    def f(self, x):\n        return x",
+        "def f(self, x):\n    if x:\n        y = 1\n    else:\n        y = 2\n"
+        "    return y")
+    assert mode == "re-indented", mode
+    assert out == ("class A:\n    def f(self, x):\n        if x:\n"
+                   "            y = 1\n        else:\n            y = 2\n"
+                   "        return y\n"), out
+
     print("ok")
     return 0
 
