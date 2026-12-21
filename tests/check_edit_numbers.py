@@ -35,6 +35,18 @@ def main() -> int:
     assert mode in ("exact", "re-indented"), mode
     assert out == "class A:\n    x = 2\n    x = 3\n", repr(out)
 
+    # A docstring inside a re-indented block keeps its own layout, and its
+    # `Args:` line must not push the code after it a level deeper.
+    mode, out = _apply_edit(
+        "class A:\n    def f(self, x):\n        return x\n",
+        "    def f(self, x):\n        return x",
+        'def f(self, x):\n    """Add one.\n\n    Args:\n        x: the value\n'
+        '    """\n    return x + 1')
+    assert mode == "re-indented", mode
+    assert out == ('class A:\n    def f(self, x):\n        """Add one.\n\n'
+                   '        Args:\n            x: the value\n        """\n'
+                   '        return x + 1\n'), out
+
     print("ok")
     return 0
 

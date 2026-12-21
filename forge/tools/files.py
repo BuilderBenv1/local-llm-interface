@@ -314,6 +314,15 @@ def _reindent(text: str, old: str, new: str) -> str:
     re-derived instead: a line ending in `:` opens a level, a closer or an
     `else`-family line closes one. Only used when the plain replacement fails
     to parse, so a correct block is never touched.
+
+    This is a sharp edge. Stripping and re-deriving every line knows nothing
+    about multi-line strings, so a docstring was flattened, and a docstring
+    line ending in `:` such as `Args:` opened a level that pushed all the code
+    after it one level too deep. Lines inside a triple-quoted string are
+    therefore kept as written, moved only by as much as their opening line
+    moved, and never change the depth. The rest is still re-derived and can
+    still come out wrong: a dedent with no closing keyword, such as a return
+    after an if block, stays inside the block, and the result still parses.
     """
     at = text.find(old)
     line_start = text.rfind("\n", 0, at) + 1
@@ -328,16 +337,27 @@ def _reindent(text: str, old: str, new: str) -> str:
         mid = False
     out = []
     depth = 0
+    quote = ""          # the delimiter of the multi-line string we are inside
+    shift = 0           # how far that string's opening line was moved
     for i, ln in enumerate(new.splitlines()):
         body = ln.strip()
+        written = len(ln.expandtabs(4)) - len(ln.expandtabs(4).lstrip())
+        if quote:
+            out.append(" " * max(written + shift, 0) + body if body else "")
+            if body.count(quote) % 2:
+                quote = ""
+            continue
         if not body:
             out.append("")
             continue
         if body.startswith((")", "]", "}", "else", "elif", "except", "finally")):
             depth = max(depth - 1, 0)
-        indent = len(base) + depth * 4
-        out.append(" " * (0 if (i == 0 and mid) else indent) + body)
-        if body.endswith(":"):
+        indent = 0 if (i == 0 and mid) else len(base) + depth * 4
+        out.append(" " * indent + body)
+        quote = next((q for q in ('"""', "'''") if body.count(q) % 2), "")
+        if quote:
+            shift = indent - written
+        elif body.endswith(":"):
             depth += 1
     return "\n".join(out)
 
