@@ -23,6 +23,7 @@ class _BrowserManager:
         self._context: BrowserContext | None = None
         self._lock = asyncio.Lock()
         self._pw = None
+        self._pages = {}
 
     async def _ensure_browser(self) -> tuple[Browser, BrowserContext]:
         """Lazily start the browser and create a context."""
@@ -47,38 +48,47 @@ class _BrowserManager:
         if self._pw is not None:
             await self._pw.stop()
             self._pw = None
+        self._pages = {}
 
-    async def open(self, url: str) -> Page:
-        """Navigate to a URL and return the page."""
+    def _page(self, key: str = "") -> Page:
+        """The page belonging to this run, or the only one open."""
+        page = self._pages.get(key)
+        if page is not None:
+            return page
+        if self._pages:
+            return next(iter(self._pages.values()))
+        raise RuntimeError("Browser not started. Call BrowserOpen first.")
+
+    async def open(self, url: str, key: str = "") -> Page:
+        """Navigate to a URL and return the page, tracked under key."""
         browser, context = await self._ensure_browser()
         page = await context.new_page()
         await page.goto(url)
+        self._pages[key] = page
         return page
 
-    async def click(self, selector: str) -> None:
+    async def click(self, selector: str, key: str = "") -> None:
         """Click an element by CSS selector."""
         if self._context is None:
             raise RuntimeError("Browser not started. Call BrowserOpen first.")
-        page = self._context.pages[0]
-        await page.click(selector)
+        await self._page(key).click(selector)
 
-    async def fill(self, selector: str, text: str) -> None:
+    async def fill(self, selector: str, text: str, key: str = "") -> None:
         """Fill an input field by CSS selector."""
         if self._context is None:
             raise RuntimeError("Browser not started. Call BrowserOpen first.")
-        page = self._context.pages[0]
-        await page.fill(selector, text)
+        await self._page(key).fill(selector, text)
 
-    async def screenshot(self, path: str) -> str:
+    async def screenshot(self, path: str, key: str = "") -> str:
         """Take a screenshot and save to the given path."""
         if self._context is None:
             raise RuntimeError("Browser not started. Call BrowserOpen first.")
-        page = self._context.pages[0]
-        await page.screenshot(path=path, type="png")
+        await self._page(key).screenshot(path=path, type="png")
         return str(Path(path).resolve())
 
     async def close(self) -> None:
         """Close the browser context. Safe to call twice, and at shutdown."""
+        self._pages.clear()
         try:
             await self._close_browser()
         except Exception:                                   # noqa: BLE001
@@ -108,7 +118,7 @@ class BrowserOpen:
             return ToolResult(False, error="No URL was given.")
 
         try:
-            page = await self._manager.open(url)
+            page = await self._manager.open(url, ctx.run_id)
             title = await page.title() or ""
             content = await page.content()
             # Extract visible text from the HTML
@@ -153,7 +163,7 @@ class BrowserShot:
         path_str = str(target)
 
         try:
-            result_path = await self._manager.screenshot(path=path_str)
+            result_path = await self._manager.screenshot(path=path_str, key=ctx.run_id)
             return ToolResult(
                 True,
                 output=f"Screenshot saved to {result_path}",
@@ -186,7 +196,7 @@ class BrowserClick:
             return ToolResult(False, error="No selector was given.")
 
         try:
-            await self._manager.click(selector)
+            await self._manager.click(selector, ctx.run_id)
             return ToolResult(True, output=f"Clicked element with selector '{selector}'")
         except Exception as e:
             return ToolResult(False, error=f"Failed to click element: {e}")
@@ -219,7 +229,7 @@ class BrowserFill:
             return ToolResult(False, error="No text was given.")
 
         try:
-            await self._manager.fill(selector, text)
+            await self._manager.fill(selector, text, ctx.run_id)
             return ToolResult(True, output=f"Filled '{selector}' with '{text}'")
         except Exception as e:
             return ToolResult(False, error=f"Failed to fill field: {e}")

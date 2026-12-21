@@ -578,7 +578,10 @@ def create_app() -> FastAPI:
         registry = build_registry(workspace)
         tool_names = ["read_file", "search", "write_file", "edit_file",
                       "list_files", "run_command", "http_request",
-                      "remember", "fetch_stored_result", "peer_send"]
+                      "remember", "fetch_stored_result", "peer_send",
+                      "browser_open", "browser_shot", "browser_click",
+                      "browser_fill", "browser_close", "process_start",
+                      "process_output", "process_stop"]
         tools = registry.subset(tool_names) if use_tools else []
 
         async def stream() -> AsyncIterator[str]:

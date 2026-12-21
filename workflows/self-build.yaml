@@ -13,7 +13,7 @@ nodes:
     kind: agent
     agent: forge-dev
     needs: [baseline]
-    tools: [read_file, search, write_file, edit_file, list_files, run_command, remember]
+    tools: [read_file, search, write_file, edit_file, list_files, run_command, remember, browser_open, browser_shot, browser_click, browser_fill, browser_close, process_start, process_output, process_stop]
     max_tool_calls: 14
     min_tool_calls: 1
     require_writes: true
