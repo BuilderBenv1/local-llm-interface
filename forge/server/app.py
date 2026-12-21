@@ -305,8 +305,11 @@ def create_app() -> FastAPI:
 
         task = asyncio.create_task(go())
         live[run_id] = Live(run_id, runner, task)
+        # Check if workspace is the scratch folder under ~/.forge
+        scratch_marker = HOME / "scratch"
+        is_scratch = str(workspace).startswith(str(scratch_marker))
         return {"id": run_id, "model": model, "workflow": wf.name,
-                "workspace": str(workspace)}
+                "workspace": str(workspace), "scratch": is_scratch}
 
     @app.post("/api/runs/{run_id}/resume")
     async def resume_run(run_id: str) -> dict:

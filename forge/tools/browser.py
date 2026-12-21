@@ -1,0 +1,244 @@
+"""Browser automation using Playwright.
+
+A single shared page per process, lazily started. BrowserOpen navigates to a URL
+and returns the title and visible text. BrowserShot saves a PNG. BrowserClick and
+BrowserFill operate on selectors. BrowserClose shuts down the browser context.
+"""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+from playwright.async_api import async_playwright, Browser, BrowserContext, Page
+
+from forge.tools.base import ToolContext, ToolResult, ToolSpec
+
+
+class _BrowserManager:
+    """Manages a single browser context per process, lazily started."""
+
+    def __init__(self):
+        self._browser: Browser | None = None
+        self._context: BrowserContext | None = None
+        self._lock = asyncio.Lock()
+
+    async def _ensure_browser(self) -> tuple[Browser, BrowserContext]:
+        """Lazily start the browser and create a context."""
+        if self._browser is None or self._context is None:
+            async with async_playwright() as p:
+                self._browser = await p.chromium.launch(headless=True)
+                self._context = await self._browser.new_context()
+        return self._browser, self._context
+
+    async def _close_browser(self) -> None:
+        """Close the browser context and browser."""
+        if self._context is not None:
+            await self._context.close()
+            self._context = None
+        if self._browser is not None:
+            await self._browser.close()
+            self._browser = None
+
+    async def open(self, url: str) -> Page:
+        """Navigate to a URL and return the page."""
+        browser, context = await self._ensure_browser()
+        page = await context.new_page()
+        await page.goto(url)
+        return page
+
+    async def click(self, selector: str) -> None:
+        """Click an element by CSS selector."""
+        if self._context is None:
+            raise RuntimeError("Browser not started. Call BrowserOpen first.")
+        page = self._context.pages[0]
+        await page.click(selector)
+
+    async def fill(self, selector: str, text: str) -> None:
+        """Fill an input field by CSS selector."""
+        if self._context is None:
+            raise RuntimeError("Browser not started. Call BrowserOpen first.")
+        page = self._context.pages[0]
+        await page.fill(selector, text)
+
+    async def screenshot(self, path: str) -> str:
+        """Take a screenshot and save to the given path."""
+        if self._context is None:
+            raise RuntimeError("Browser not started. Call BrowserOpen first.")
+        page = self._context.pages[0]
+        await page.screenshot(path=path, type="png")
+        return str(Path(path).resolve())
+
+    async def close(self) -> None:
+        """Close the browser context."""
+        await self._close_browser()
+
+
+class BrowserOpen:
+    spec = ToolSpec(
+        name="browser_open",
+        description=("Navigate to a URL and return the page title and visible text. "
+                     "Use this to load web pages for inspection."),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Full URL including https://"},
+            },
+            "required": ["url"],
+        },
+    )
+
+    def __init__(self, manager: _BrowserManager):
+        self._manager = manager
+
+    async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        url = str(args.get("url", "")).strip()
+        if not url:
+            return ToolResult(False, error="No URL was given.")
+
+        try:
+            page = await self._manager.open(url)
+            title = await page.title() or ""
+            content = await page.content()
+            # Extract visible text from the HTML
+            import re
+            visible_text = re.findall(r'<[^>]*>([^<]+)</[^>]*>', content)
+            text_lines = [t.strip() for t in visible_text if t.strip()]
+            text = "\n".join(text_lines[:100])  # Limit to first 100 lines
+            return ToolResult(
+                True,
+                output=f"Title: {title}\n\nVisible text:\n{text}",
+                data={"url": url, "title": title},
+            )
+        except Exception as e:
+            return ToolResult(False, error=f"Failed to open URL: {e}")
+
+
+class BrowserShot:
+    spec = ToolSpec(
+        name="browser_shot",
+        description=("Save a screenshot of the current page as a PNG file. "
+                     "The path is relative to the workspace."),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path for the PNG file."},
+            },
+            "required": ["path"],
+        },
+    )
+
+    def __init__(self, manager: _BrowserManager):
+        self._manager = manager
+
+    async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        path_str = str(args.get("path", "")).strip()
+        if not path_str:
+            return ToolResult(False, error="No path was given.")
+
+        try:
+            result_path = await self._manager.screenshot(path=path_str)
+            return ToolResult(
+                True,
+                output=f"Screenshot saved to {result_path}",
+                data={"path": result_path},
+            )
+        except Exception as e:
+            return ToolResult(False, error=f"Failed to take screenshot: {e}")
+
+
+class BrowserClick:
+    spec = ToolSpec(
+        name="browser_click",
+        description=("Click an element on the page by CSS selector. "
+                     "Use this to interact with buttons, links, or other clickable elements."),
+        parameters={
+            "type": "object",
+            "properties": {
+                "selector": {"type": "string", "description": "CSS selector for the element."},
+            },
+            "required": ["selector"],
+        },
+    )
+
+    def __init__(self, manager: _BrowserManager):
+        self._manager = manager
+
+    async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        selector = str(args.get("selector", "")).strip()
+        if not selector:
+            return ToolResult(False, error="No selector was given.")
+
+        try:
+            await self._manager.click(selector)
+            return ToolResult(True, output=f"Clicked element with selector '{selector}'")
+        except Exception as e:
+            return ToolResult(False, error=f"Failed to click element: {e}")
+
+
+class BrowserFill:
+    spec = ToolSpec(
+        name="browser_fill",
+        description=("Fill an input field on the page by CSS selector. "
+                     "Use this to enter text into form fields."),
+        parameters={
+            "type": "object",
+            "properties": {
+                "selector": {"type": "string", "description": "CSS selector for the input."},
+                "text": {"type": "string", "description": "Text to fill into the field."},
+            },
+            "required": ["selector", "text"],
+        },
+    )
+
+    def __init__(self, manager: _BrowserManager):
+        self._manager = manager
+
+    async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        selector = str(args.get("selector", "")).strip()
+        text = str(args.get("text", "")).strip()
+        if not selector:
+            return ToolResult(False, error="No selector was given.")
+        if not text:
+            return ToolResult(False, error="No text was given.")
+
+        try:
+            await self._manager.fill(selector, text)
+            return ToolResult(True, output=f"Filled '{selector}' with '{text}'")
+        except Exception as e:
+            return ToolResult(False, error=f"Failed to fill field: {e}")
+
+
+class BrowserClose:
+    spec = ToolSpec(
+        name="browser_close",
+        description=("Close the browser and free resources. Call this when done "
+                     "using the browser to avoid leaving processes running."),
+        parameters={
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+    )
+
+    def __init__(self, manager: _BrowserManager):
+        self._manager = manager
+
+    async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        try:
+            await self._manager.close()
+            return ToolResult(True, output="Browser closed.")
+        except Exception as e:
+            return ToolResult(False, error=f"Failed to close browser: {e}")
+
+
+def build_browser_tools() -> list[Any]:
+    """Build the browser tools with a shared manager."""
+    manager = _BrowserManager()
+    return [
+        BrowserOpen(manager),
+        BrowserShot(manager),
+        BrowserClick(manager),
+        BrowserFill(manager),
+        BrowserClose(manager),
+    ]

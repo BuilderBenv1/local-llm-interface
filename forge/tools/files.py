@@ -296,35 +296,6 @@ def _un_number(block: str) -> str:
     return "\n".join(out)
 
 
-def _reindent(text: str, old: str, new: str) -> str:
-    """Give `new` the same leading indent as the block it is replacing.
-
-    Models routinely write new_text at column 0 while the target sits inside a
-    class or function, which compiles to an unexpected-indent error. The exact
-    match has already proved where the block is, so shift the replacement to
-    suit instead of rejecting it.
-    """
-    at = text.find(old)
-    line_start = text.rfind("\n", 0, at) + 1
-    want = text[line_start:at]
-    if want.strip():
-        return new
-    have = new[:len(new) - len(new.lstrip())]
-    delta = len(want) - len(have)
-    if delta == 0:
-        return new
-    out = []
-    for ln in new.splitlines():
-        if not ln.strip():
-            out.append(ln)
-        elif delta > 0:
-            out.append(" " * delta + ln)
-        else:
-            cut = min(-delta, len(ln) - len(ln.lstrip()))
-            out.append(ln[cut:])
-    return "\n".join(out)
-
-
 def _parses(src: str) -> bool:
     """True if src is valid Python. False for YAML, Markdown and the rest."""
     import ast
@@ -333,36 +304,6 @@ def _parses(src: str) -> bool:
         return True
     except SyntaxError:
         return False
-
-
-def _reindent(text: str, old: str, new: str) -> str:
-    """Give `new` the same leading indent as the block it is replacing.
-
-    Models routinely write new_text at column 0 while the target sits inside a
-    class or function, which compiles to an unexpected-indent error. The exact
-    match has already proved where the block is, so shift the replacement to
-    suit instead of rejecting it.
-    """
-    at = text.find(old)
-    line_start = text.rfind("\n", 0, at) + 1
-    prefix = text[line_start:at]
-    if prefix.strip():
-        return new                      # mid-line match: indent already in place
-    want = prefix + old[:len(old) - len(old.lstrip())]
-    have = new[:len(new) - len(new.lstrip())]
-    delta = len(want) - len(have)
-    if delta == 0:
-        return new
-    out = []
-    for ln in new.splitlines():
-        if not ln.strip():
-            out.append(ln)
-        elif delta > 0:
-            out.append(" " * delta + ln)
-        else:
-            cut = min(-delta, len(ln) - len(ln.lstrip()))
-            out.append(ln[cut:])
-    return "\n".join(out)
 
 
 def _reindent(text: str, old: str, new: str) -> str:

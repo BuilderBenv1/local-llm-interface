@@ -320,13 +320,29 @@ async def send(
         if forced and tools:
             messages.append({"role": "user", "content": NO_TOOLS_LEFT})
 
+        # Fakes and third-party engines may not implement info().
+        info = await engine.info(model) if hasattr(engine, "info") else None
+        caps = getattr(info, "capabilities", None) or ()
+        # Only the plain engine takes native tools. chat_call is the same as
+        # engine.chat here (no MOA), so we can pass native schemas directly.
+        plain = True
+        native = ([t.spec.to_native_schema() for t in tools]
+                  if plain and tools and "tools" in caps else None)
         completion = await engine.chat(
             model, messages, num_ctx=context_window,
             num_predict=max_output_tokens, temperature=0.4,
-            think=(chat.think and not forced), on_text=on_text)
+            think=(chat.think and not forced), on_text=on_text,
+            **({"tools": native} if native else {}))
 
         reply = clean_reply(completion.text)
-        call = None if forced else extract_tool_call(reply)
+        call = None
+        if not forced:
+            calls = getattr(completion, "tool_calls", None) or []
+            if calls:
+                first = calls[0]
+                call = (first.get("name", ""), first.get("args") or {})
+            else:
+                call = extract_tool_call(reply)
         if call is None:
             reply = strip_tool_calls(reply) or reply
             break
