@@ -68,6 +68,36 @@ async def main() -> None:
             check(label, not r.ok and "jail" not in procs._running_procs,
                   repr(r.error)[:80])
 
+        # The run_command leash: allowlisted programs run by exec, anything
+        # else is refused, and a pipeline needs shell: true.
+        r = await tools["process_start"].run(
+            {"name": "ok", "command": f'"{sys.executable}" -u -c "print(42)"'},
+            ctx)
+        check("allowed runs by exec",
+              r.ok and r.data.get("shell") is False and "42" in r.output,
+              repr(r.output or r.error)[:80])
+        await tools["process_stop"].run({"name": "ok"}, ctx)
+
+        r = await tools["process_start"].run(
+            {"name": "bad", "command": "whoami"}, ctx)
+        check("disallowed refused",
+              not r.ok and "not an allowed command" in r.error
+              and "bad" not in procs._running_procs, repr(r.error)[:80])
+
+        pipeline = (f'"{sys.executable}" -c "print(chr(98)); print(chr(97))"'
+                    f' | sort')
+        r = await tools["process_start"].run(
+            {"name": "pipe", "command": pipeline}, ctx)
+        check("pipeline without shell refused",
+              not r.ok and "shell: true" in r.error, repr(r.error)[:80])
+        r = await tools["process_start"].run(
+            {"name": "pipe", "command": pipeline, "shell": True}, ctx)
+        out = (r.output or "").split()
+        check("shell: true runs pipeline",
+              r.ok and r.data.get("shell") is True and out == ["a", "b"],
+              repr(r.output or r.error)[:80])
+        await tools["process_stop"].run({"name": "pipe"}, ctx)
+
         (ws / "sub").mkdir()
         r = await tools["process_start"].run(
             {"name": "sub", "command": f'"{sys.executable}" -u -c '
@@ -86,7 +116,8 @@ async def main() -> None:
         r = await tools["process_start"].run(
             {"name": "srv",
              "command": f'"{sys.executable}" -m http.server {port} '
-                        f'--bind 127.0.0.1'}, ctx)
+                        f'--bind 127.0.0.1',
+             "shell": True}, ctx)
         check("server started", r.ok, r.error or "")
         check("server listening", await listening(port, want=True))
 

@@ -1,8 +1,9 @@
 """Background process management.
 
-ProcessStart launches a subprocess via asyncio.create_subprocess_shell, keeps
-the handle in a module-level dict keyed by name, and returns the first ~40
-lines of output after a short wait so an immediate crash is visible.
+ProcessStart launches a subprocess under the same rules as run_command (an
+allowlisted program, exec unless a shell is asked for or needed), keeps the
+handle in a module-level dict keyed by name, and returns the first ~40 lines
+of output after a short wait so an immediate crash is visible.
 
 ProcessOutput reads whatever the process has produced since last read.
 
@@ -13,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
+import shutil
 import signal
 import subprocess
 from dataclasses import dataclass, field
@@ -20,6 +23,15 @@ from pathlib import Path
 from typing import Any
 
 from forge.tools.base import ToolContext, ToolResult, ToolSpec, safe_path
+from forge.tools.shell import ALIASES, DEFAULT_ALLOWLIST, SHELL_ONLY
+
+
+# Shell syntax. Outside quotes, any of these means the command needs a shell.
+_SHELL_SYNTAX = ("&&", "||", "|", ">", "<", ";", "`", "$(")
+
+
+def _quoted(token: str) -> bool:
+    return len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'"
 
 
 # Module-level dict to track running processes by name
@@ -41,10 +53,11 @@ def _spawn_kwargs() -> dict[str, Any]:
 async def _terminate(proc: asyncio.subprocess.Process) -> None:
     """Kill the process and everything it started.
 
-    The command runs under a shell, so proc is the shell and the real work is
-    its child. Killing only the shell leaves the child running: a stopped
-    `python -m http.server` keeps serving, and because it still holds the
-    stdout pipe, proc.wait() never returns. Hence the tree kill, and the
+    Under a shell, proc is the shell and the real work is its child; a dev
+    server such as `npm run dev` starts children of its own even under exec.
+    Killing only proc leaves those running: a stopped `python -m http.server`
+    under a shell keeps serving, and because it still holds the stdout pipe,
+    proc.wait() never returns. Hence the tree kill, and the
     bounded wait so a stubborn child cannot hang the caller.
     """
     if proc.returncode is None:
@@ -94,6 +107,9 @@ class ProcessStart:
                 "cwd": {"type": "string", "description": (
                     "Folder inside the workspace to run in (optional; "
                     "defaults to the workspace).")},
+                "shell": {"type": "boolean",
+                          "description": "Run through the shell. Needed for "
+                                         "pipes, &&, and redirection. Default false."},
             },
             "required": ["name", "command"],
         },
@@ -124,14 +140,69 @@ class ProcessStart:
             return ToolResult(False, error=(
                 f"Process '{name}' is already running. Use process_stop first."))
 
+        # The same leash as run_command: the program must be on its allowlist,
+        # and a shell is used only when the call asks for one or the program
+        # is a shell builtin. Unlike run_command, shell syntax in the command
+        # does not switch a shell on by itself. In shell mode only the first
+        # word is checked, so letting a stray `&` choose the shell would let
+        # anything after it run unchecked.
+        # `2>&1` is a no-op, since stderr is already merged, and models add it
+        # constantly; run_command strips it for the same reason.
+        raw = command.replace("2>&1", "").strip()
         try:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                cwd=str(cwd),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                **_spawn_kwargs(),
-            )
+            tokens = shlex.split(raw, posix=False)
+        except ValueError as e:
+            return ToolResult(False, error=f"Could not read that command: {e}")
+        if not tokens:
+            return ToolResult(False, error="No command was given.")
+        first = tokens[0]
+        exe = Path(first.strip("\"'")).name.lower()
+        exe = exe[:-4] if exe.endswith(".exe") else exe
+        use_shell = bool(args.get("shell")) or exe in SHELL_ONLY
+        if use_shell and exe in ALIASES:
+            raw = ALIASES[exe] + raw[len(first):]
+            exe = ALIASES[exe]
+        if exe not in DEFAULT_ALLOWLIST:
+            return ToolResult(False, error=(
+                f"'{exe}' is not an allowed command. Allowed: "
+                f"{', '.join(sorted(DEFAULT_ALLOWLIST))}."))
+        argv: list[str] = []
+        if use_shell:
+            if shutil.which(exe) is None and exe not in SHELL_ONLY:
+                return ToolResult(False, error=(
+                    f"'{exe}' is not installed on this computer."))
+        else:
+            # A quoted argument reaches the program whole, so only bare
+            # tokens can be shell syntax.
+            if any(not _quoted(t) and any(m in t for m in _SHELL_SYNTAX)
+                   for t in tokens):
+                return ToolResult(False, error=(
+                    "Pipes and redirection need shell: true. Either add "
+                    "shell: true to this call, or run the bare command "
+                    "on its own."))
+            # posix=False keeps the quotes, which exec would pass on as part
+            # of the argument: `-c "print(1)"` would hand Python a string
+            # literal and print nothing.
+            argv = [t[1:-1] if _quoted(t) else t for t in tokens]
+            if shutil.which(argv[0]) is None:
+                return ToolResult(False, error=(
+                    f"'{exe}' is not installed on this computer."))
+
+        try:
+            if use_shell:
+                proc = await asyncio.create_subprocess_shell(
+                    raw, cwd=str(cwd),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    **_spawn_kwargs(),
+                )
+            else:
+                proc = await asyncio.create_subprocess_exec(
+                    *argv, cwd=str(cwd),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    **_spawn_kwargs(),
+                )
         except (OSError, ValueError) as e:
             return ToolResult(False, error=f"Could not start the process: {e}")
 
@@ -160,7 +231,8 @@ class ProcessStart:
             pass
 
         text = initial_output.decode("utf-8", errors="replace").rstrip()
-        return ToolResult(True, output=text or "(no output yet)", data={"name": name})
+        return ToolResult(True, output=text or "(no output yet)",
+                          data={"name": name, "shell": use_shell})
 
 
 @dataclass
