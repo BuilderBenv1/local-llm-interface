@@ -248,7 +248,11 @@ function openRun(id) {
   document.querySelectorAll('[data-run]').forEach((el) =>
     el.setAttribute('aria-current', String(el.dataset.run === id)));
   $('main').innerHTML = '';
-  $('barRun').textContent = id;
+  const row = S.runs.find((r) => r.id === id) || {};
+  const ws = row.workspace || '';
+  const scratch = /[\\/]\.forge[\\/]/.test(ws);
+  $('barRun').textContent = ws ? `${id} · ${ws}${scratch ? ' (scratch)' : ''}` : id;
+  $('barRun').classList.toggle('scratch', scratch);
   setBar();
 
   S.es = new EventSource(`/api/runs/${id}/events`);
