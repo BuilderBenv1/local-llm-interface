@@ -20,7 +20,7 @@ from forge import chat as chatmod
 from forge import claude_code
 from forge import kimi as kimimod
 from forge import discover, hub, profile as profiles, pull
-from forge import library
+from forge import library, mcp
 from forge.harness.graph import WorkflowError, load
 from forge.harness.runner import Runner
 from forge.llm import Engine
@@ -582,6 +582,11 @@ def create_app() -> FastAPI:
                       "browser_open", "browser_shot", "browser_click",
                       "browser_fill", "browser_close", "process_start",
                       "process_output", "process_stop"]
+        # MCP tool names are server.tool and come from the user's config, so
+        # they cannot be listed above. Every configured server's tools are
+        # already in the registry; offer them all.
+        tool_names += [n for n in registry.names()
+                       if isinstance(registry.get(n), mcp.MCPTool)]
         tools = registry.subset(tool_names) if use_tools else []
 
         async def stream() -> AsyncIterator[str]:
