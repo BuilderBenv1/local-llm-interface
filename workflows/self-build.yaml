@@ -34,6 +34,11 @@ nodes:
       than retyping it. If an edit fails, read the error and re-read the lines
       before trying again. Do not open a file you do not intend to change.
 
+      Work through every numbered step before you land. Do not stop after the
+      first edit and call it done.
+
+      When a command contains a pipe or a redirect, pass shell: true.
+
       One tool call per reply, inside a fenced block, nothing outside it.
 
   - id: changed

@@ -1,0 +1,52 @@
+name: Self build
+description: Implement one change to Forge, gated on the tree actually changing.
+inputs:
+  goal: what to change and why
+
+nodes:
+  - id: baseline
+    kind: tool
+    tool: run_command
+    args: { command: "python scripts/changed.py snapshot" }
+
+  - id: build
+    kind: agent
+    agent: forge-dev
+    needs: [baseline]
+    tools: [read_file, search, write_file, edit_file, list_files, run_command, remember]
+    max_tool_calls: 14
+    min_tool_calls: 1
+    require_writes: true
+    max_output_tokens: 4096
+    prompt: |
+      Goal: {{goal}}
+
+      You have 14 tool calls. Spend at most 5 of them reading, then write. The
+      run is gated on the tree actually changing, so a turn that ends with
+      only reads is a failed run.
+
+      For each edit:
+        1. read_file the target - use start_line and end_line if it is long
+        2. edit_file with old_text copied EXACTLY from what read_file printed
+        3. if the file is new, use write_file instead
+
+      edit_file matches on exact text. Copy it from the read output rather
+      than retyping it. If an edit fails, read the error and re-read the lines
+      before trying again. Do not open a file you do not intend to change.
+
+      Work through every numbered step before you land. Do not stop after the
+      first edit and call it done.
+
+      One tool call per reply, inside a fenced block, nothing outside it.
+
+  - id: changed
+    kind: tool
+    tool: run_command
+    needs: [build]
+    args: { command: "python scripts/changed.py check" }
+
+  - id: verify
+    kind: tool
+    tool: run_command
+    needs: [changed]
+    args: { command: "python -m pytest -q" }

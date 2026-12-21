@@ -278,6 +278,93 @@ class EditFile:
                           data={"path": raw_path, "strategy": matched})
 
 
+def _numbered(block: str) -> bool:
+    """True if the block carries `12: ` prefixes from read_file output."""
+    for ln in block.splitlines():
+        head, sep, _ = ln.lstrip().partition(": ")
+        if sep and head.isdigit():
+            return True
+    return False
+
+
+def _un_number(block: str) -> str:
+    """Strip read_file's `12: ` prefixes, keeping the code's indentation."""
+    out = []
+    for ln in block.splitlines():
+        head, sep, rest = ln.lstrip().partition(": ")
+        out.append(rest if sep and head.isdigit() else ln)
+    return "\n".join(out)
+
+
+def _reindent(text: str, old: str, new: str) -> str:
+    """Give `new` the same leading indent as the block it is replacing.
+
+    Models routinely write new_text at column 0 while the target sits inside a
+    class or function, which compiles to an unexpected-indent error. The exact
+    match has already proved where the block is, so shift the replacement to
+    suit instead of rejecting it.
+    """
+    at = text.find(old)
+    line_start = text.rfind("\n", 0, at) + 1
+    want = text[line_start:at]
+    if want.strip():
+        return new
+    have = new[:len(new) - len(new.lstrip())]
+    delta = len(want) - len(have)
+    if delta == 0:
+        return new
+    out = []
+    for ln in new.splitlines():
+        if not ln.strip():
+            out.append(ln)
+        elif delta > 0:
+            out.append(" " * delta + ln)
+        else:
+            cut = min(-delta, len(ln) - len(ln.lstrip()))
+            out.append(ln[cut:])
+    return "\n".join(out)
+
+
+def _parses(src: str) -> bool:
+    """True if src is valid Python. False for YAML, Markdown and the rest."""
+    import ast
+    try:
+        ast.parse(src)
+        return True
+    except SyntaxError:
+        return False
+
+
+def _reindent(text: str, old: str, new: str) -> str:
+    """Give `new` the same leading indent as the block it is replacing.
+
+    Models routinely write new_text at column 0 while the target sits inside a
+    class or function, which compiles to an unexpected-indent error. The exact
+    match has already proved where the block is, so shift the replacement to
+    suit instead of rejecting it.
+    """
+    at = text.find(old)
+    line_start = text.rfind("\n", 0, at) + 1
+    prefix = text[line_start:at]
+    if prefix.strip():
+        return new                      # mid-line match: indent already in place
+    want = prefix + old[:len(old) - len(old.lstrip())]
+    have = new[:len(new) - len(new.lstrip())]
+    delta = len(want) - len(have)
+    if delta == 0:
+        return new
+    out = []
+    for ln in new.splitlines():
+        if not ln.strip():
+            out.append(ln)
+        elif delta > 0:
+            out.append(" " * delta + ln)
+        else:
+            cut = min(-delta, len(ln) - len(ln.lstrip()))
+            out.append(ln[cut:])
+    return "\n".join(out)
+
+
 def _apply_edit(text: str, old: str, new: str) -> tuple[str | None, str]:
     """Exact match, then progressively more forgiving ones.
 
@@ -285,9 +372,22 @@ def _apply_edit(text: str, old: str, new: str) -> tuple[str | None, str]:
     an edit that fails purely on whitespace is a wasted turn. Each fallback is
     still anchored on the full block, so it cannot match something unrelated.
     """
+    # read_file prints `12: code`, and models copy those prefixes into
+    # old_text. Drop them from both sides before anything else is tried, or
+    # the exact and whitespace passes can never match.
+    if _numbered(old):
+        old = _un_number(old)
+        new = _un_number(new)
     count = text.count(old)
     if count == 1:
-        return "exact", text.replace(old, new)
+        plain = text.replace(old, new, 1)
+        if not _parses(text):
+            return "exact", plain        # not Python; leave the text alone
+        if _parses(plain):
+            return "exact", plain
+        # The replacement broke the parse. Retry at the block's own indent.
+        shifted = text.replace(old, _reindent(text, old, new), 1)
+        return ("re-indented" if _parses(shifted) else "exact"), shifted
     if count > 1:
         return "ambiguous", text
 

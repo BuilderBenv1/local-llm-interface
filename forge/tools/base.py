@@ -72,6 +72,19 @@ class ToolSpec:
             lines.append(f"  - {key} ({meta.get('type', 'string')}, {flag}): {desc}")
         return "\n".join(lines)
 
+    def to_native_schema(self) -> dict[str, Any]:
+        """OpenAI-style tool schema for providers that support native tool
+        calling (e.g. Ollama). The harness can hand this straight to the
+        model instead of relying on the fenced text protocol."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
 
 class Tool(Protocol):
     spec: ToolSpec
