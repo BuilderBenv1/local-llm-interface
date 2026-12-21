@@ -166,6 +166,7 @@ class Engine:
         think: bool | str = False,
         stop: list[str] | None = None,
         on_text: Callable[[str], None] | None = None,
+        tools: list[dict] | None = None,
         max_continuations: int = 6,
     ) -> Completion:
         """Generate, and keep going if the answer is cut short."""
