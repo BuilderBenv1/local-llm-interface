@@ -65,7 +65,8 @@ capability router. Python owns control flow; the model fills leaves.
 
 - Processes a chat starts live across turns by design: a chat asked to start
   a dev server must leave it up for the user and for later turns. They end at
-  `process_stop` or when the Forge server shuts down, which reaps every owner.
+  `process_stop`, when the chat is deleted (which also closes its browser
+  page), or when the Forge server shuts down, which reaps every owner.
 - A process tree survives a hard kill of the server. Reaping happens in
   teardown code, which a killed process never runs.
 - `_reindent` re-derives indentation for an edit that would not otherwise

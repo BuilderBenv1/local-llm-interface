@@ -545,6 +545,11 @@ def create_app() -> FastAPI:
 
     @app.delete("/api/chats/{cid}")
     async def chat_delete(cid: str) -> dict:
+        # A chat's tools run under its id, so that is what its processes and
+        # its browser page are filed under. Once the chat is gone no later
+        # turn can stop them, so they go first.
+        await procs.reap(cid)
+        await MANAGER.close_page(cid)
         chatmod.delete(cid)
         return {"ok": True}
 

@@ -7,6 +7,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import httpx
+
+from forge import chat as chatmod
+from forge.server.app import create_app
 from forge.tools import procs
 from forge.tools.base import ToolContext
 from forge.tools.registry import build_registry
@@ -75,12 +79,28 @@ async def main() -> None:
         check("server tree is gone", await listening(port, want=False))
 
         # Server shutdown reaps with no run id: every owner, chats included.
-        for name, owner in (("run-proc", "run-1"), ("chat-proc", "chat-1")):
+        for name, owner in (("run-proc", "run-1"), ("chat-proc", "chat-2")):
             r = await tools["process_start"].run(
                 {"name": name, "command": f'"{sys.executable}" -c '
                                           f'"import time; time.sleep(30)"'},
                 ToolContext(workspace=ws, run_id=owner))
             check(f"{name} started", r.ok, r.error or "")
+        # Deleting a chat stops what the chat started, through the real
+        # endpoint. ASGITransport runs the app on this loop, which the process
+        # handles are bound to, and skips startup, so no sweep is launched.
+        chatmod.CHATS = ws / "chats"
+        transport = httpx.ASGITransport(app=create_app())
+        async with httpx.AsyncClient(transport=transport,
+                                     base_url="http://forge") as client:
+            resp = await client.delete("/api/chats/chat-2")
+        check("chat delete ok", resp.status_code == 200, resp.text[:80])
+        check("chat's process reaped", "chat-proc" not in procs._running_procs)
+        check("others left running", "run-proc" in procs._running_procs)
+
+        r = await tools["process_start"].run(
+            {"name": "chat-proc", "command": f'"{sys.executable}" -c '
+                                             f'"import time; time.sleep(30)"'},
+            ToolContext(workspace=ws, run_id="chat-1"))
         reaped = await procs.reap()
         check("shutdown reaps all owners",
               sorted(reaped) == ["chat-proc", "run-proc"], repr(reaped))
