@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from forge.tools.base import ToolContext, ToolResult, ToolSpec
+from forge.tools.base import ToolContext, ToolResult, ToolSpec, safe_path
 
 
 # Module-level dict to track running processes by name
@@ -91,7 +91,9 @@ class ProcessStart:
             "properties": {
                 "name": {"type": "string", "description": "Name for this process."},
                 "command": {"type": "string", "description": "Command to run."},
-                "cwd": {"type": "string", "description": "Working directory (optional)."},
+                "cwd": {"type": "string", "description": (
+                    "Folder inside the workspace to run in (optional; "
+                    "defaults to the workspace).")},
             },
             "required": ["name", "command"],
         },
@@ -100,12 +102,22 @@ class ProcessStart:
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         name = str(args.get("name", ""))
         command = str(args.get("command", "")).strip()
-        cwd_str = str(args.get("cwd") or ctx.workspace)
+        raw_cwd = str(args.get("cwd") or ".")
 
         if not name:
             return ToolResult(False, error="No process name was given.")
         if not command:
             return ToolResult(False, error="No command was given.")
+
+        # The working folder goes through safe_path like every other tool's
+        # path, so a process cannot be started from outside the workspace.
+        try:
+            cwd = safe_path(ctx.workspace, raw_cwd)
+        except ValueError as e:
+            return ToolResult(False, error=str(e))
+        if not cwd.is_dir():
+            return ToolResult(False, error=f"'{raw_cwd}' is not a folder in the "
+                                           f"workspace.")
 
         # Check if already running
         if name in _running_procs:
@@ -115,7 +127,7 @@ class ProcessStart:
         try:
             proc = await asyncio.create_subprocess_shell(
                 command,
-                cwd=cwd_str,
+                cwd=str(cwd),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 **_spawn_kwargs(),

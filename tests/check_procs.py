@@ -57,6 +57,26 @@ async def main() -> None:
         r = await tools["process_output"].run({"name": "nope"}, ctx)
         check("unknown name refused", not r.ok, repr(r.error)[:80])
 
+        # cwd is jailed like every other tool path: outside the workspace and
+        # missing folders are refused, and nothing is started for either.
+        quick = f'"{sys.executable}" -c "print(1)"'
+        for label, cwd in (("cwd outside refused", ".."),
+                           ("absolute cwd refused", str(ws.parent)),
+                           ("missing cwd refused", "no-such-folder")):
+            r = await tools["process_start"].run(
+                {"name": "jail", "command": quick, "cwd": cwd}, ctx)
+            check(label, not r.ok and "jail" not in procs._running_procs,
+                  repr(r.error)[:80])
+
+        (ws / "sub").mkdir()
+        r = await tools["process_start"].run(
+            {"name": "sub", "command": f'"{sys.executable}" -u -c '
+                                       f'"import os; print(os.getcwd())"',
+             "cwd": "sub"}, ctx)
+        check("cwd inside allowed", r.ok and r.output.strip().endswith("sub"),
+              repr(r.output or r.error)[:80])
+        await tools["process_stop"].run({"name": "sub"}, ctx)
+
         # Reaping is the case the runner relies on: a run that ends must not
         # leave a server behind. The server is a grandchild under a shell, so
         # the port going dead proves the whole tree was killed, not the shell.
