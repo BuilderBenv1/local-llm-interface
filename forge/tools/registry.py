@@ -37,9 +37,6 @@ def build_registry(workspace: Path, *, allow_hosts: list[str] | None = None,
     for tool in (procs.ProcessStart(), procs.ProcessOutput(),
                  procs.ProcessStop()):
         reg.register(tool)
-    manager = browser._BrowserManager()
-    for tool in (browser.BrowserOpen(manager), browser.BrowserShot(manager),
-                 browser.BrowserClick(manager), browser.BrowserFill(manager),
-                 browser.BrowserClose(manager)):
+    for tool in browser.build_browser_tools():
         reg.register(tool)
     return reg

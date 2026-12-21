@@ -27,6 +27,7 @@ from forge.llm import Engine
 from forge.routing import Router, RoutingStore
 from forge.routing import seed as routing_seed
 from forge.tools.base import ToolContext
+from forge.tools.browser import MANAGER, build_browser_tools
 from forge.tools.registry import build_registry
 
 STATIC = Path(__file__).parent / "static"
@@ -124,6 +125,7 @@ def create_app() -> FastAPI:
             task.cancel()
         for entry in live.values():
             entry.runner.stop()
+        await MANAGER.close()
         await engine.aclose()
 
     # ------------------------------------------------------------- status --

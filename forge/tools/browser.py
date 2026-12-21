@@ -22,13 +22,18 @@ class _BrowserManager:
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self._lock = asyncio.Lock()
+        self._pw = None
 
     async def _ensure_browser(self) -> tuple[Browser, BrowserContext]:
         """Lazily start the browser and create a context."""
         if self._browser is None or self._context is None:
-            async with async_playwright() as p:
-                self._browser = await p.chromium.launch(headless=True)
-                self._context = await self._browser.new_context()
+            # The driver must outlive the launch. `async with async_playwright()`
+            # stops it on block exit, which closes the browser it just started,
+            # so every later call fails with "target closed".
+            if self._pw is None:
+                self._pw = await async_playwright().start()
+            self._browser = await self._pw.chromium.launch(headless=True)
+            self._context = await self._browser.new_context()
         return self._browser, self._context
 
     async def _close_browser(self) -> None:
@@ -39,6 +44,9 @@ class _BrowserManager:
         if self._browser is not None:
             await self._browser.close()
             self._browser = None
+        if self._pw is not None:
+            await self._pw.stop()
+            self._pw = None
 
     async def open(self, url: str) -> Page:
         """Navigate to a URL and return the page."""
@@ -70,8 +78,11 @@ class _BrowserManager:
         return str(Path(path).resolve())
 
     async def close(self) -> None:
-        """Close the browser context."""
-        await self._close_browser()
+        """Close the browser context. Safe to call twice, and at shutdown."""
+        try:
+            await self._close_browser()
+        except Exception:                                   # noqa: BLE001
+            pass
 
 
 class BrowserOpen:
@@ -135,6 +146,11 @@ class BrowserShot:
         path_str = str(args.get("path", "")).strip()
         if not path_str:
             return ToolResult(False, error="No path was given.")
+        # page.screenshot resolves against the process cwd, so pin it to the
+        # workspace or the file lands where the agent cannot see it.
+        target = (ctx.workspace / path_str).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        path_str = str(target)
 
         try:
             result_path = await self._manager.screenshot(path=path_str)
@@ -232,9 +248,12 @@ class BrowserClose:
             return ToolResult(False, error=f"Failed to close browser: {e}")
 
 
+MANAGER = _BrowserManager()
+
+
 def build_browser_tools() -> list[Any]:
     """Build the browser tools with a shared manager."""
-    manager = _BrowserManager()
+    manager = MANAGER
     return [
         BrowserOpen(manager),
         BrowserShot(manager),
