@@ -98,6 +98,13 @@ async def main() -> None:
               repr(r.output or r.error)[:80])
         await tools["process_stop"].run({"name": "pipe"}, ctx)
 
+        # A workflow that narrows run_command's allowlist narrows this too.
+        narrow = build_registry(ws, shell_allowlist={"git"}).subset(["process_start"])[0]
+        r = await narrow.run({"name": "narrow", "command": f'"{sys.executable}" -V'}, ctx)
+        check("narrowed allowlist applies",
+              (not r.ok) and "not an allowed command" in (r.error or ""),
+              (r.error or "")[:40])
+
         (ws / "sub").mkdir()
         r = await tools["process_start"].run(
             {"name": "sub", "command": f'"{sys.executable}" -u -c '

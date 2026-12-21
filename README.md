@@ -145,7 +145,10 @@ first principles.
 - **A stuck detector** watches for the same tool failing repeatedly and tells
   the model to stop retrying and read the error.
 - **Shell has no shell.** Commands are argument lists against an allowlist,
-  jailed to the workspace, timed out, output capped.
+  jailed to the workspace, timed out, output capped. A pipe or redirect needs
+  an explicit `shell: true` and is otherwise refused, because in shell mode
+  only the first word is checked. `run_command` and `process_start` share
+  these rules and the same allowlist.
 - **HTTP blocks private and loopback addresses** unless a workflow opts in.
 - **A stopped process takes its children with it.** Commands run under a
   shell, and killing only the shell left `python -m http.server` serving

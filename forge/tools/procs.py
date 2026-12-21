@@ -14,8 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shlex
-import shutil
 import signal
 import subprocess
 from dataclasses import dataclass, field
@@ -23,15 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from forge.tools.base import ToolContext, ToolResult, ToolSpec, safe_path
-from forge.tools.shell import ALIASES, DEFAULT_ALLOWLIST, SHELL_ONLY
-
-
-# Shell syntax. Outside quotes, any of these means the command needs a shell.
-_SHELL_SYNTAX = ("&&", "||", "|", ">", "<", ";", "`", "$(")
-
-
-def _quoted(token: str) -> bool:
-    return len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'"
+from forge.tools.shell import DEFAULT_ALLOWLIST, prepare
 
 
 # Module-level dict to track running processes by name
@@ -115,6 +105,10 @@ class ProcessStart:
         },
     )
 
+    # The registry passes run_command's allowlist here too, so a workflow
+    # that narrows one narrows both. None means the default.
+    allowlist: set[str] | None = None
+
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         name = str(args.get("name", ""))
         command = str(args.get("command", "")).strip()
@@ -140,53 +134,15 @@ class ProcessStart:
             return ToolResult(False, error=(
                 f"Process '{name}' is already running. Use process_stop first."))
 
-        # The same leash as run_command: the program must be on its allowlist,
-        # and a shell is used only when the call asks for one or the program
-        # is a shell builtin. Unlike run_command, shell syntax in the command
-        # does not switch a shell on by itself. In shell mode only the first
-        # word is checked, so letting a stray `&` choose the shell would let
-        # anything after it run unchecked.
-        # `2>&1` is a no-op, since stderr is already merged, and models add it
-        # constantly; run_command strips it for the same reason.
-        raw = command.replace("2>&1", "").strip()
+        # The same leash as run_command, through the same function: the
+        # program must be on the allowlist, and a shell is used only when the
+        # call asks for one or the program is a shell builtin.
         try:
-            tokens = shlex.split(raw, posix=False)
+            prep = prepare(command, self.allowlist or DEFAULT_ALLOWLIST,
+                           shell=bool(args.get("shell")))
         except ValueError as e:
-            return ToolResult(False, error=f"Could not read that command: {e}")
-        if not tokens:
-            return ToolResult(False, error="No command was given.")
-        first = tokens[0]
-        exe = Path(first.strip("\"'")).name.lower()
-        exe = exe[:-4] if exe.endswith(".exe") else exe
-        use_shell = bool(args.get("shell")) or exe in SHELL_ONLY
-        if use_shell and exe in ALIASES:
-            raw = ALIASES[exe] + raw[len(first):]
-            exe = ALIASES[exe]
-        if exe not in DEFAULT_ALLOWLIST:
-            return ToolResult(False, error=(
-                f"'{exe}' is not an allowed command. Allowed: "
-                f"{', '.join(sorted(DEFAULT_ALLOWLIST))}."))
-        argv: list[str] = []
-        if use_shell:
-            if shutil.which(exe) is None and exe not in SHELL_ONLY:
-                return ToolResult(False, error=(
-                    f"'{exe}' is not installed on this computer."))
-        else:
-            # A quoted argument reaches the program whole, so only bare
-            # tokens can be shell syntax.
-            if any(not _quoted(t) and any(m in t for m in _SHELL_SYNTAX)
-                   for t in tokens):
-                return ToolResult(False, error=(
-                    "Pipes and redirection need shell: true. Either add "
-                    "shell: true to this call, or run the bare command "
-                    "on its own."))
-            # posix=False keeps the quotes, which exec would pass on as part
-            # of the argument: `-c "print(1)"` would hand Python a string
-            # literal and print nothing.
-            argv = [t[1:-1] if _quoted(t) else t for t in tokens]
-            if shutil.which(argv[0]) is None:
-                return ToolResult(False, error=(
-                    f"'{exe}' is not installed on this computer."))
+            return ToolResult(False, error=str(e))
+        raw, argv, use_shell = prep.raw, prep.argv, prep.use_shell
 
         try:
             if use_shell:

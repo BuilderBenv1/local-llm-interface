@@ -7,6 +7,7 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from forge.tools import files
+from forge.tools.shell import RunCommand
 from forge.tools.base import ToolContext, parse_args
 
 fails = 0
@@ -83,6 +84,36 @@ async def main():
 
         r = await tools["read_file"].run({"path": "../../etc/passwd"}, ctx)
         check("path escape blocked", not r.ok, r.error[:38])
+
+        # run_command: shell syntax needs shell: true and never switches a
+        # shell on by itself, because shell mode checks only the first word.
+        # Quotes reach the program unwrapped, and a | or ; inside them is text.
+        run = RunCommand()
+        py = f'"{sys.executable}"'
+        pipe = f'{py} -c "print(chr(98)); print(chr(97))" | sort'
+        r = await run.run({"command": pipe}, ctx)
+        check("pipe needs shell: true",
+              (not r.ok) and "shell: true" in (r.error or ""), (r.error or "")[:40])
+        r = await run.run({"command": pipe, "shell": True}, ctx)
+        check("shell: true runs pipe",
+              r.ok and r.output.split() == ["a", "b"], repr(r.output[:20]))
+        r = await run.run({"command": f'{py} -c "print(42)"'}, ctx)
+        check("quoted -c prints 42", r.ok and r.output.strip() == "42",
+              repr(r.output[:20]))
+        # The ; and | here are inside quotes, so this must run by exec, not
+        # be handed to a shell that would happen to cope with them.
+        modes = []
+
+        async def emit(kind, data):
+            if kind == "command" and data.get("state") == "start":
+                modes.append(data["shell"])
+
+        seen = ToolContext(workspace=ws, run_id="t", emit=emit)
+        r = await run.run({"command": f'{py} -c "import sys; print(sys.argv[1])" '
+                                      f'"a b|c"'}, seen)
+        check("quoted arg arrives whole",
+              r.ok and r.output.strip() == "a b|c" and modes == [False],
+              repr(r.output[:20]) + f" shell={modes}")
 
 
 # --- failure output reaches the model ------------------------------------

@@ -34,7 +34,8 @@ def build_registry(workspace: Path, *, allow_hosts: list[str] | None = None,
         for tool in mcp.tools_from_config():
             reg.register(tool)
     from . import browser, procs
-    for tool in (procs.ProcessStart(), procs.ProcessOutput(),
+    for tool in (procs.ProcessStart(allowlist=shell_allowlist),
+                 procs.ProcessOutput(),
                  procs.ProcessStop()):
         reg.register(tool)
     for tool in browser.build_browser_tools():
