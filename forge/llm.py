@@ -38,6 +38,7 @@ class Completion:
     done_reason: str = "stop"
     prompt_tokens: int = 0
     output_tokens: int = 0
+    tool_calls: list[dict] = field(default_factory=list)  # native tool calls from the model
     model: str = ""
     continuations: int = 0
     truncated: bool = False          # ran out of continuation attempts
@@ -194,7 +195,8 @@ class Engine:
                                     max_continuations)
 
     async def _once(self, model, messages, ctx, predict, temperature, top_p,
-                    think, stop, on_text) -> Completion:
+                    think, stop, on_text,
+                    tools: list[dict] | None = None) -> Completion:
         body: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -212,6 +214,8 @@ class Engine:
                 "top_p": top_p,
             },
         }
+        if tools:
+            body["tools"] = tools
         if stop:
             body["options"]["stop"] = stop
 
@@ -231,6 +235,19 @@ class Engine:
                     out.text += c
                     if on_text:
                         on_text(c)
+                for call in msg.get("tool_calls") or ():
+                    fn = call.get("function") or {}
+                    called = fn.get("name")
+                    if not called:
+                        continue
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            raw_args = json.loads(raw_args or "{}")
+                        except ValueError:
+                            raw_args = {}
+                    out.tool_calls.append({"name": called,
+                                           "args": raw_args or {}})
                 if chunk.get("done"):
                     out.done_reason = chunk.get("done_reason", "stop")
                     out.prompt_tokens = chunk.get("prompt_eval_count", 0)
