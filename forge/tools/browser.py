@@ -56,20 +56,14 @@ class _BrowserManager:
         self._pages = {}
 
     def _page(self, key: str = "") -> Page:
-        """The page belonging to this run, or the only one open."""
+        """The page this run opened, and never another run's. Any open page
+        that is not this run's belongs to a run that is driving it, so there
+        is no page a run without its own could safely be given."""
         page = self._pages.get(key)
-        if page is not None:
-            return page
-        if len(self._pages) == 1:
-            return next(iter(self._pages.values()))
-        if self._pages:
-            # With several pages open, picking one means this run would click
-            # and type into a page another run is driving.
-            raise RuntimeError(
-                f"Run '{key}' has no browser page of its own, and "
-                f"{len(self._pages)} pages belong to other runs. "
-                f"Call browser_open first.")
-        raise RuntimeError("Browser not started. Call BrowserOpen first.")
+        if page is None:
+            raise RuntimeError(f"Run '{key}' has no browser page open. "
+                               f"Call browser_open first.")
+        return page
 
     async def open(self, url: str, key: str = "") -> Page:
         """Navigate to a URL and return the page, tracked under key."""

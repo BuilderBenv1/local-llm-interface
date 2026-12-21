@@ -63,6 +63,14 @@ async def check_pages_per_run() -> None:
         await m.close_page("a")
         assert second.is_closed(), "run a's page was not closed"
         assert "a" not in m._pages, "run a is still tracked"
+
+        # Even with a single page open, it is run b's, not run a's.
+        try:
+            m._page("a")
+        except RuntimeError as e:
+            assert "'a'" in str(e) and "browser_open" in str(e), str(e)
+        else:
+            raise AssertionError("run a was given run b's only page")
         assert not other.is_closed(), "closing run a closed run b's page"
         assert m._browser is not None and m._browser.is_connected(), \
             "closing a page took the browser down"

@@ -68,9 +68,6 @@ capability router. Python owns control flow; the model fills leaves.
   `process_stop` or when the Forge server shuts down, which reaps every owner.
 - A process tree survives a hard kill of the server. Reaping happens in
   teardown code, which a killed process never runs.
-- A browser call from a run with no page of its own falls back to the only
-  open page, even if another run opened it. With several pages open it is
-  refused instead.
 - `_reindent` re-derives indentation for an edit that would not otherwise
   parse. A block written entirely at column 0 gives it no indent hints, so a
   dedent with no closing keyword inside one cannot be seen.
