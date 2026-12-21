@@ -82,7 +82,7 @@ class RunCommand:
         first = raw.split()[0].strip("\"'") if raw.split() else ""
         exe = Path(first).name.lower()
         exe = exe[:-4] if exe.endswith(".exe") else exe
-        use_shell = bool(args.get("shell")) or self.shell or exe in SHELL_ONLY
+        use_shell = bool(args.get("shell")) or self.shell or exe in SHELL_ONLY or any(ch in raw for ch in "|>;<&;")
 
         if use_shell:
             if exe in ALIASES:

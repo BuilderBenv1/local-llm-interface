@@ -378,18 +378,24 @@ def _reindent(text: str, old: str, new: str) -> str:
     line_start = text.rfind("\n", 0, at) + 1
     prefix = text[line_start:at]
     if prefix.strip():
-        return new                      # mid-line match: indent already in place
-    base = prefix + old[:len(old) - len(old.lstrip())]
+        # Mid-line match: the first line continues an existing line, so it is
+        # left unindented; later lines align under the match.
+        base = " " * len(prefix)
+        mid = True
+    else:
+        base = prefix + old[:len(old) - len(old.lstrip())]
+        mid = False
     out = []
     depth = 0
-    for ln in new.splitlines():
+    for i, ln in enumerate(new.splitlines()):
         body = ln.strip()
         if not body:
             out.append("")
             continue
         if body.startswith((")", "]", "}", "else", "elif", "except", "finally")):
             depth = max(depth - 1, 0)
-        out.append(" " * (len(base) + depth * 4) + body)
+        indent = len(base) + depth * 4
+        out.append(" " * (0 if (i == 0 and mid) else indent) + body)
         if body.endswith(":"):
             depth += 1
     return "\n".join(out)
