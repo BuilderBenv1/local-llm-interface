@@ -33,6 +33,7 @@ class Node:
     tools: list[str] = field(default_factory=list)
     max_tool_calls: int = 8
     min_tool_calls: int = 0
+    require_writes: bool = False           # a build step must change a file
     max_output_tokens: int = 2048
     complexity: Any = ""                  # routing hint: low|medium|high or 0..1;
                                           # overrides the agent's declared effort

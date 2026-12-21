@@ -13,3 +13,4 @@ sessions/
 Thumbs.db
 .forge/
 runs/
+.changed-snapshot

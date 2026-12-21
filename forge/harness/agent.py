@@ -25,8 +25,49 @@ from forge.tools.base import Tool, ToolContext, ToolResult, parse_args
 # JSON, and a malformed fence is still recoverable text.
 # The header group allows `\`\`\`tool read_file`, which models produce often
 # enough to be worth accepting rather than rejecting for a retry.
+# Matched to the closing fence or the end of the reply, with header and body
+# split afterwards. A regex that demanded a newline after `tool` failed on the
+# whole-block-on-one-line shape, and an unparsed block reads as a final answer -
+# which silently ends a build node that was only describing what it would do.
 TOOL_BLOCK = re.compile(
-    r"```(?:tool|TOOL)[ \t]*(?P<hdr>[^\n]*)\n(?P<body>.*?)(?:\n```|\Z)", re.DOTALL)
+    r"```(?:tool|TOOL)[ \t]*(?P<content>.*?)(?:```|\Z)", re.DOTALL)
+
+# Redefined rather than edited in place: the original pattern went through an
+# escaping layer, so its exact bytes are not worth matching. This version takes
+# the whole block body and normalises it afterwards instead of requiring a
+# newline after `tool`.
+TOOL_BLOCK = re.compile(
+    r"```(?:tool|TOOL)[ \t]*(?P<inner>.*?)(?:```|\Z)", re.DOTALL | re.IGNORECASE)
+
+_ARG_KEYS = ("name", "path", "content", "old_text", "new_text", "command",
+             "pattern", "query", "url", "args", "shell", "timeout", "glob",
+             "max_bytes", "start_line", "end_line", "body", "headers",
+             "method", "message", "child_id", "tool")
+
+# Argument names worth cutting a single-line call on. Literal on purpose:
+# guessing at arbitrary `key:` pairs would slice a `content:` body in half.
+_ONE_LINE_SPLIT = re.compile(
+    r"(?<=\s)(?=(?:%s)\s*:)" % "|".join(_ARG_KEYS), re.IGNORECASE)
+
+
+def _block_body(match) -> str:
+    """Normalise a captured block into `key: value` lines.
+
+    Two shapes break the line-based argument parser and both were produced by
+    real models: the whole call written on the fence line, and a real newline
+    written as the two characters `\\n` because the call was copied out of a
+    script. Both are repaired here rather than bounced back for a retry that
+    would very likely go the same way.
+    """
+    inner = (match.group("inner") or "").strip()
+    if "\\n" in inner and "\n" not in inner:
+        inner = inner.replace("\\n", "\n")
+    if "\n" not in inner:
+        parts = [p.strip() for p in _ONE_LINE_SPLIT.split(inner) if p.strip()]
+        first = parts[0].split(":", 1)[0].strip().lower() if parts else ""
+        if len(parts) > 1 and first == "name":
+            inner = "\n".join(parts)
+    return inner
 
 # The example below uses REAL tool and argument names on purpose. An earlier
 # version used placeholders like "argument_one", and the model copied them
@@ -69,6 +110,30 @@ REPEATING = (
 # Exact-signature matching misses the common case: the same failing command
 # retried with slightly different flags. Counting consecutive failures of the
 # same tool catches it.
+# A build node that reads for twenty turns and lands having written nothing
+# has done no work, and the `changed` gate then fails the run with nothing to
+# explain it. These make "you must actually edit something" a property of the
+# loop instead of a hope in the prompt.
+WRITE_TOOLS = frozenset({"write_file", "edit_file"})
+WRITE_GRACE = 8          # extra turns granted while nothing has been written
+READ_BUDGET = 6          # turns of reading before the first "now write" push
+
+READ_LEFT = (
+    "You have read enough to start. Make the first edit now, then read only "
+    "the lines you still need. Do not survey the rest of the project.")
+
+WRITE_LEFT = (
+    "You have used your tool budget and have not changed a file yet. Write "
+    "now. Use edit_file with old_text copied exactly from what read_file "
+    "gave you, or write_file for a path that does not exist yet. Do not read "
+    "anything else unless an edit fails.")
+
+WRITE_NUDGE = (
+    "You have not changed any file yet. Do not describe the work - do it. "
+    "Call edit_file or write_file now, using the fenced block format. "
+    "Do not explain first.")
+
+
 STUCK = (
     "{tool} has now failed {n} times in a row. Stop retrying it. Read the "
     "error text above carefully - it says what is actually wrong. If a file "
@@ -139,7 +204,11 @@ def extract_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
     match = TOOL_BLOCK.search(text)
     if not match:
         return None
-    body = match.group("body").strip()
+    body = match.group("content").strip()
+    if "\n" not in body and re.search(r"\s[A-Za-z_]\w*:\s", body):
+        # Everything on one line: split on the ` key: ` boundaries so the same
+        # one-argument-per-line parser still applies.
+        body = re.sub(r"\s+(?=[A-Za-z_][A-Za-z0-9_]*:\s)", "\n", body)
     args = parse_args(body)
     name = str(args.pop("name", "")).strip()
 
@@ -152,6 +221,35 @@ def extract_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
     if not name and body:
         # A bare tool name on the first line, with arguments after it. Common
         # when the model drops the `name:` prefix.
+        first, _, rest = body.partition("\n")
+        candidate = first.strip().strip("`:")
+        if candidate and " " not in candidate and ":" not in candidate:
+            name = candidate
+            args = parse_args(rest)
+
+    return (name, args) if name else None
+
+
+def extract_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
+    """Pull the first tool call out of a reply, if there is one.
+
+    Redefined here rather than edited in place. Deliberately forgiving: every
+    shape below was produced by a real local model, and rejecting them would
+    just burn a turn on a retry that would likely go the same way.
+    """
+    match = TOOL_BLOCK.search(text)
+    if not match:
+        return None
+    body = _block_body(match)
+    args = parse_args(body)
+    name = str(args.pop("name", "")).strip()
+
+    if not name:
+        header = re.search(r"```(?:tool|TOOL)[ \t]+(\S+)", text, re.IGNORECASE)
+        if header:
+            name = header.group(1).strip().strip("`:")
+
+    if not name and body:
         first, _, rest = body.partition("\n")
         candidate = first.strip().strip("`:")
         if candidate and " " not in candidate and ":" not in candidate:
@@ -175,7 +273,8 @@ async def run_agent(
     *,
     max_tool_calls: int = 8,
     min_tool_calls: int = 0,
-    max_output_tokens: int = 2048,
+    require_writes: bool = False,
+    max_output_tokens: int = 4096,
     context_window: int = 16384,
     temperature: float = 0.3,
     on_text: Callable[[str], None] | None = None,
@@ -215,7 +314,13 @@ async def run_agent(
     nudges = 0
     fail_streak: dict[str, int] = {}
 
-    for turn in range(max_tool_calls + 1):
+    mangled_nudges = 0
+    writes = 0
+    read_nagged = False
+    grace = WRITE_GRACE if require_writes else 0
+    hard_limit = max_tool_calls + grace
+
+    for turn in range(hard_limit + 1):
         if control is not None:
             if control.stop:
                 result.text = result.text or control.partial
@@ -227,6 +332,15 @@ async def run_agent(
                     "into account before continuing]\n"
                     + control.steer.pop(0))})
         forced = turn == max_tool_calls          # the landing: no tools left
+        forced = turn >= max_tool_calls
+        if forced and require_writes and writes == 0 and turn < hard_limit:
+            forced = False
+            if turn == max_tool_calls:
+                messages.append({"role": "user", "content": WRITE_LEFT})
+        elif (require_writes and writes == 0 and not read_nagged
+                and READ_BUDGET <= turn < max_tool_calls):
+            read_nagged = True
+            messages.append({"role": "user", "content": READ_LEFT})
         if forced and tools:
             messages.append({"role": "user", "content": NO_TOOLS_LEFT})
 
@@ -251,20 +365,48 @@ async def run_agent(
                 control.partial = visible
         call = None if forced else extract_tool_call(reply)
 
+        if call is None and not forced and "```tool" in reply.lower() and nudges < 1:
+            # It did emit a block, it just did not parse. Ending the node here
+            # accepts a description as if it were the work.
+            nudges += 1
+            messages.append({"role": "assistant", "content": reply})
+            messages.append({"role": "user", "content": (
+                "That fenced block did not parse. Put the tool name on its own "
+                "line as `name: <tool>`, then one argument per line, and send "
+                "it again with nothing else.")})
+            if on_event:
+                await on_event("node.nudge", {"reason": "unparsed fenced block"})
+            continue
+
         if call is None:
             # A model that announces what it is about to do, without doing it,
             # is the single most common way an agent turn is wasted. Nudge once
             # rather than accepting an empty result.
-            if (tools and not forced and result.tool_calls < min_tool_calls
-                    and nudges < 1):
+            mangled = "```tool" in reply.lower()
+            if tools and not forced and mangled and mangled_nudges < 2:
+                mangled_nudges += 1
+                messages.append({"role": "assistant", "content": reply})
+                messages.append({"role": "user", "content": (
+                    "Your fenced block did not parse. Send it again with the "
+                    "first line exactly `name: <tool>`, one argument per "
+                    "line, and nothing outside the block.")})
+                if on_event:
+                    await on_event("node.nudge", {"reason": "unparsed block"})
+                continue
+
+            starving = require_writes and writes == 0 and not forced
+            if (tools and not forced and nudges < 1
+                    and (starving or result.tool_calls < min_tool_calls)):
                 nudges += 1
                 messages.append({"role": "assistant", "content": reply})
                 messages.append({"role": "user", "content": (
+                    WRITE_NUDGE if starving else
                     "You described what you would do but did not do it. "
                     "Call the tool now, using the fenced block format. "
                     "Do not explain first.")})
                 if on_event:
-                    await on_event("node.nudge", {"reason": "no tool call"})
+                    await on_event("node.nudge", {
+                        "reason": "no write" if starving else "no tool call"})
                 continue
             result.text = strip_tool_calls(reply) or reply
             result.hit_limit = forced and bool(tools)
@@ -309,6 +451,8 @@ async def run_agent(
             outcome = ToolResult(False, error=f"The tool failed unexpectedly: {e}")
 
         result.tool_calls += 1
+        if outcome.ok and name in WRITE_TOOLS:
+            writes += 1
         result.steps.append({"tool": name, "ok": outcome.ok,
                              "error": outcome.error, "args": args})
         if on_event:
@@ -318,8 +462,27 @@ async def run_agent(
         remaining = max_tool_calls - result.tool_calls
         footer = f"\n\n({remaining} tool calls remaining)" if remaining <= 3 else ""
         rendered = spill.render(outcome, name, ctx)
+        parts = [f"Result of {name}:", "", rendered]
+        if completion.truncated and name in ("write_file", "edit_file"):
+            # The call was parsed out of a reply that ran out of continuation
+            # budget, so its content may stop mid-file. The syntax gate catches
+            # that in Python but not in prose or YAML, so say it outright.
+            parts += ["", "That reply was cut off before it finished. Check the "
+                          "file is complete, and make smaller edits."]
+            if on_event:
+                await on_event("node.warning",
+                               {"message": "reply truncated mid-call"})
+        # Consecutive failures of the same tool. Exact-signature matching in the
+        # repetition detector misses a command retried with different flags,
+        # which is the common shape.
+        fail_streak[name] = 0 if outcome.ok else fail_streak.get(name, 0) + 1
+        if fail_streak[name] >= 3:
+            parts += ["", STUCK.format(tool=name, n=fail_streak[name])]
+            fail_streak[name] = 0
+            if on_event:
+                await on_event("node.stuck", {"tool": name})
         messages.append({"role": "user",
-                         "content": f"Result of {name}:\n\n{rendered}{footer}"})
+                         "content": "\n".join(parts) + footer})
 
     result.hit_limit = True
     return result

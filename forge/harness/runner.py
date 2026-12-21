@@ -469,6 +469,7 @@ class Runner:
             self.tools_for(node), ctx,
             max_tool_calls=node.max_tool_calls,
             min_tool_calls=node.min_tool_calls,
+            require_writes=node.require_writes,
             max_output_tokens=node.max_output_tokens,
             context_window=self.context_window,
             temperature=definition.temperature,

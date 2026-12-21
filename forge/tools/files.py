@@ -240,11 +240,20 @@ class EditFile:
 
         text = target.read_text(encoding="utf-8", errors="replace")
         matched, replaced = _apply_edit(text, old, new)
+        if matched is None and "\\n" in old:
+            # Copied out of a script rather than out of the file, so newlines
+            # arrived as literal backslash-n. Unescape and try once, instead of
+            # spending a turn on a retry the model would make identically.
+            alt = old.replace("\\n", "\n").replace('\\"', '"')
+            alt_matched, alt_replaced = _apply_edit(text, alt, new)
+            if alt_matched and alt_matched != "ambiguous":
+                matched, replaced = alt_matched, alt_replaced
         if matched is None:
             return ToolResult(False, error=(
                 f"That exact text was not found in '{raw_path}'. Read the file "
                 f"again and copy the text to replace exactly as it appears, "
-                f"including indentation."))
+                f"including indentation - from the read_file output, not from a "
+                f"script you wrote."))
         if matched == "ambiguous":
             return ToolResult(False, error=(
                 f"That text appears more than once in '{raw_path}'. Include "
