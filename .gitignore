@@ -14,3 +14,5 @@ Thumbs.db
 .forge/
 runs/
 .changed-snapshot
+# Backups left by one-off patch scripts.
+*.bak
