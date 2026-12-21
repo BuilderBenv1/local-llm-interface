@@ -81,7 +81,12 @@ files, ran the tests, and the three generated tests pass under an independent
 - **Web UI** — live node timeline, streaming output, tool calls as they happen,
   workspace file browser, workflow editor, model switcher
 - **CLI** — `forge run`, `check`, `list`, `validate`
-- **Tools** — files (read/write/edit/list), allowlisted shell, HTTP
+- **Tools** — files (read/write/edit/list), allowlisted shell, HTTP,
+  headless browser (Playwright), background processes
+- **Native tool calling** — models that advertise the `tools` capability get
+  JSON tool schemas; every other model keeps the fenced text protocol
+- **MCP servers** — `forge mcp` registers a server; its tools are offered to
+  chat and can be named in a workflow node as `server.tool`
 - **Agents** — builder, researcher, planner, reviewer, writer, summariser
 - **Capability routing** — run with `-m auto` and each step picks its engine
   from a SQL capability store that learns from recorded outcomes
@@ -142,11 +147,14 @@ first principles.
 - **Shell has no shell.** Commands are argument lists against an allowlist,
   jailed to the workspace, timed out, output capped.
 - **HTTP blocks private and loopback addresses** unless a workflow opts in.
+- **A stopped process takes its children with it.** Commands run under a
+  shell, and killing only the shell left `python -m http.server` serving
+  after its run had ended. Processes are killed as a tree, and a run's
+  processes and browser page are closed when the run ends.
 
 ## Not built yet
 
-File-watch and webhook triggers, MCP servers, browser automation,
-sub-workflows.
+File-watch and webhook triggers, sub-workflows.
 
 ## Requirements
 
@@ -155,6 +163,12 @@ Python 3.13+, [Ollama](https://ollama.com) running locally, and one model:
 ```
 ollama pull qwen3:8b
 pip install -r requirements.txt
+```
+
+The browser tools also need Chromium. Everything else runs without it:
+
+```
+python -m playwright install chromium
 ```
 
 ## Layout
@@ -175,7 +189,7 @@ forge/
     graph.py        workflow DAG, validation, mini-YAML reader
     agent.py        the bounded tool loop
     runner.py       the executor and event log
-  tools/            files, shell, http
+  tools/            files, shell, http, browser, processes
   server/           FastAPI + the web UI
 workflows/          your workflows
 docs/               design spec and implementation plan

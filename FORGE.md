@@ -9,7 +9,10 @@ capability router. Python owns control flow; the model fills leaves.
 - `write_file` and `edit_file` syntax-check before writing. Keep both.
 - `read_file` is token-budgeted and returns a slice plus where to resume.
 - `search` exists so a model can locate a line without reading a file.
-- The tool protocol is fenced text, not JSON schemas. Small models emit fences.
+- Native tool calling is used only when the model advertises `tools` and the
+  engine is the plain one, never `moa.chat`. Everything else uses the fenced
+  text protocol, because small models emit fences far more reliably than
+  JSON. `extract_tool_call` must keep parsing fences.
 - `llm.py` sends `truncate: false, shift: false`. Without them Ollama silently
   drops half the prompt.
 - A context-wall error widens the window to the model maximum and retries once.
@@ -20,6 +23,12 @@ capability router. Python owns control flow; the model fills leaves.
 - `routing_decisions` and `routing_outcomes` are append-only, enforced by triggers.
 - Engine removal is `status = 'disabled'` or `'deprecated'`. Never DELETE.
 - Secrets are `{{secret:NAME}}`, resolved at call time, never at config time.
+- A background process is killed as a tree: `taskkill /T` on Windows, its
+  process group on POSIX. Commands run under a shell, so killing the handle
+  kills only the shell; the child keeps running, and `proc.wait()` never
+  returns because the child still holds the output pipe.
+- A run's background processes and its browser page are closed at run end.
+  The browser itself stays up for other runs.
 
 ## Rules for changes
 
@@ -34,15 +43,33 @@ capability router. Python owns control flow; the model fills leaves.
 ## Layout
 
 `forge/llm.py` transport · `forge/harness/` graph, agent loop, runner ·
-`forge/tools/` files, search, shell, web, memory · `forge/mcp.py` MCP client ·
+`forge/tools/` files, search, shell, web, memory, browser, procs · `forge/mcp.py` MCP client ·
 `forge/routing/` store, router, discovery, benchmarks ·
 `forge/server/` FastAPI and the UI · `tests/`
 
 ## Known gaps, in priority order
 
 1. No secrets UI. Keys go through `forge mcp` or the keychain by hand.
-2. No native tool calling; the protocol is fences even when the model
-   advertises the `tools` capability.
-3. No browser tool. No background process manager.
-4. No triggers (cron, webhook, file-watch).
-5. Web UI chat cannot choose a folder; runs can.
+2. No triggers (cron, webhook, file-watch).
+3. Web UI chat cannot choose a folder; runs can.
+
+## Built since the gaps above were listed
+
+- Native tool calling, behind the capability gate described in the invariants.
+- A headless browser tool (Playwright), one page per run.
+- A background process manager (`process_start`, `process_output`,
+  `process_stop`).
+- MCP servers, registered with `forge mcp`, usable from workflows and chat.
+
+## Sharp edges
+
+- Processes a chat starts are not reaped. They are tagged with the chat id,
+  and nothing ends them until `process_stop` or the server exits.
+- A process tree survives a hard kill of the server. Reaping happens in
+  teardown code, which a killed process never runs.
+- A browser call from a run with no page of its own falls back to the only
+  open page, even if another run opened it. With several pages open it is
+  refused instead.
+- `_reindent` re-derives indentation for an edit that would not otherwise
+  parse. A block written entirely at column 0 gives it no indent hints, so a
+  dedent with no closing keyword inside one cannot be seen.
