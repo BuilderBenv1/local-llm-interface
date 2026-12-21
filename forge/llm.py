@@ -176,7 +176,7 @@ class Engine:
 
         try:
             first = await self._once(model, messages, ctx, predict, temperature,
-                                     top_p, want_think, stop, on_text)
+                                     top_p, want_think, stop, on_text, tools)
         except OllamaError as e:
             if not e.is_context_wall:
                 raise
@@ -187,7 +187,7 @@ class Engine:
                 raise
             ctx = widened
             first = await self._once(model, messages, ctx, predict, temperature,
-                                     top_p, want_think, stop, on_text)
+                                     top_p, want_think, stop, on_text, tools)
             first.widened = widened
 
         return await self._continue(model, messages, first, ctx, predict,
