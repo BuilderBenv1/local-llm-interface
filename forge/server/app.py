@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -57,7 +58,30 @@ class Live:
         self.run_id, self.runner, self.task = run_id, runner, task
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="Forge", docs_url=None, redoc_url=None)
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Defined ahead of the app because FastAPI takes it at construction.
+        # _sweep, live and engine are bound further down in create_app; they
+        # are looked up when the server starts, by which time all exist.
+        app.state.sweeper = asyncio.create_task(_sweep())
+        yield
+        # Not in a finally: like the shutdown hook this replaces, it runs on
+        # an orderly shutdown only.
+        task = getattr(app.state, "sweeper", None)
+        if task:
+            task.cancel()
+        for entry in live.values():
+            entry.runner.stop()
+        # Stopping a runner only asks it to stop, and its teardown may not run
+        # before the loop closes. Chats have no teardown at all. Reaping every
+        # owner here is what keeps a server started by either from outliving
+        # Forge.
+        await procs.reap()
+        await MANAGER.close()
+        await engine.aclose()
+
+    app = FastAPI(title="Forge", docs_url=None, redoc_url=None,
+                  lifespan=lifespan)
     engine = Engine()
     live: dict[str, Live] = {}
 
@@ -70,10 +94,6 @@ def create_app() -> FastAPI:
 
     RUNS.mkdir(parents=True, exist_ok=True)
     WORKFLOWS.mkdir(parents=True, exist_ok=True)
-
-    @app.on_event("startup")
-    async def _startup() -> None:
-        app.state.sweeper = asyncio.create_task(_sweep())
 
     async def _sweep() -> None:
         """Scan Hugging Face a few times a day, in the background.
@@ -118,21 +138,6 @@ def create_app() -> FastAPI:
             except Exception:                                   # noqa: BLE001
                 pass
             await asyncio.sleep(1800)
-
-    @app.on_event("shutdown")
-    async def _shutdown() -> None:
-        task = getattr(app.state, "sweeper", None)
-        if task:
-            task.cancel()
-        for entry in live.values():
-            entry.runner.stop()
-        # Stopping a runner only asks it to stop, and its teardown may not run
-        # before the loop closes. Chats have no teardown at all. Reaping every
-        # owner here is what keeps a server started by either from outliving
-        # Forge.
-        await procs.reap()
-        await MANAGER.close()
-        await engine.aclose()
 
     # ------------------------------------------------------------- status --
     @app.get("/api/status")

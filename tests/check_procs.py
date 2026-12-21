@@ -127,6 +127,22 @@ async def main() -> None:
         check("nothing left running", not procs._running_procs,
               repr(list(procs._running_procs)))
 
+        # The same, through the app's real startup and shutdown. Nothing is
+        # awaited between them, so the sweeper is cancelled before its first
+        # step and never reaches Ollama or the network.
+        r = await tools["process_start"].run(
+            {"name": "late", "command": f'"{sys.executable}" -c '
+                                        f'"import time; time.sleep(30)"'},
+            ToolContext(workspace=ws, run_id="chat-3"))
+        app = create_app()
+        async with app.router.lifespan_context(app):
+            sweeper = getattr(app.state, "sweeper", None)
+        check("startup starts the sweeper", sweeper is not None)
+        check("shutdown cancels the sweeper",
+              sweeper is not None and sweeper.cancelled())
+        check("app shutdown reaps", not procs._running_procs,
+              repr(list(procs._running_procs)))
+
 
 async def listening(port: int, want: bool) -> bool:
     """Poll for up to three seconds until the port is or is not accepting."""
