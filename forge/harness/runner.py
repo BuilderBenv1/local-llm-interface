@@ -24,6 +24,7 @@ from forge.harness.graph import Node, Workflow
 from forge.llm import Engine, ModelUnavailable, OllamaError, estimate_tokens
 from forge.routing import Decision, NoEligibleEngine, Router, TaskSpec, complexity_of
 from forge.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
+from forge.tools import procs
 
 TEMPLATE = re.compile(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}")
 
@@ -313,6 +314,7 @@ class Runner:
             await self.log.emit("run.error", {"message": str(e)})
 
         await delegation.reap(self)
+        await procs.reap(self.state.id)
         if self.state.status == "running":
             failed = [n for n in self.wf.nodes if n.status == "failed"]
             self.state.status = "failed" if failed else "done"

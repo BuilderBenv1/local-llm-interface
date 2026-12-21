@@ -1,11 +1,13 @@
 """Process checks. No model, no network, no GPU - runs in under a second."""
 import asyncio
+import socket
 import sys
 import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from forge.tools import procs
 from forge.tools.base import ToolContext
 from forge.tools.registry import build_registry
 
@@ -50,6 +52,41 @@ async def main() -> None:
 
         r = await tools["process_output"].run({"name": "nope"}, ctx)
         check("unknown name refused", not r.ok, repr(r.error)[:80])
+
+        # Reaping is the case the runner relies on: a run that ends must not
+        # leave a server behind. The server is a grandchild under a shell, so
+        # the port going dead proves the whole tree was killed, not the shell.
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        r = await tools["process_start"].run(
+            {"name": "srv",
+             "command": f'"{sys.executable}" -m http.server {port} '
+                        f'--bind 127.0.0.1'}, ctx)
+        check("server started", r.ok, r.error or "")
+        check("server listening", await listening(port, want=True))
+
+        reaped = await procs.reap("some-other-run")
+        check("other run left alone", reaped == [] and await listening(port, True),
+              repr(reaped))
+
+        reaped = await procs.reap("t")
+        check("own run reaped", reaped == ["srv"], repr(reaped))
+        check("server tree is gone", await listening(port, want=False))
+
+
+async def listening(port: int, want: bool) -> bool:
+    """Poll for up to three seconds until the port is or is not accepting."""
+    for _ in range(30):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                up = True
+        except OSError:
+            up = False
+        if up == want:
+            return True
+        await asyncio.sleep(0.1)
+    return False
 
 
 asyncio.run(main())

@@ -6,11 +6,15 @@ lines of output after a short wait so an immediate crash is visible.
 
 ProcessOutput reads whatever the process has produced since last read.
 
-ProcessStop terminates it.
+ProcessStop terminates it, and reap() terminates whatever a run left behind
+when the run ends.
 """
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,6 +24,57 @@ from forge.tools.base import ToolContext, ToolResult, ToolSpec
 
 # Module-level dict to track running processes by name
 _running_procs: dict[str, asyncio.subprocess.Process] = {}
+
+# The run that started each process. The dict above is shared by every run in
+# the server, so reaping at the end of one run must not touch another run's
+# processes.
+_owners: dict[str, str] = {}
+
+
+def _spawn_kwargs() -> dict[str, Any]:
+    """On POSIX the shell gets its own session, so the whole group it starts
+    can be signalled at once. Windows needs no flag because taskkill walks the
+    tree by parent id."""
+    return {} if os.name == "nt" else {"start_new_session": True}
+
+
+async def _terminate(proc: asyncio.subprocess.Process) -> None:
+    """Kill the process and everything it started.
+
+    The command runs under a shell, so proc is the shell and the real work is
+    its child. Killing only the shell leaves the child running: a stopped
+    `python -m http.server` keeps serving, and because it still holds the
+    stdout pipe, proc.wait() never returns. Hence the tree kill, and the
+    bounded wait so a stubborn child cannot hang the caller.
+    """
+    if proc.returncode is None:
+        if os.name == "nt":
+            await asyncio.to_thread(
+                subprocess.run, ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except asyncio.TimeoutError:
+        pass
+
+
+async def reap(run_id: str | None = None) -> list[str]:
+    """Terminate every process the run started, or every process at all when
+    run_id is None. Called from the runner's teardown so a run that ends or is
+    stopped does not leave a server behind. Returns the names it stopped."""
+    names = [n for n in list(_running_procs)
+             if run_id is None or _owners.get(n) == run_id]
+    for name in names:
+        proc = _running_procs.pop(name, None)
+        _owners.pop(name, None)
+        if proc is not None:
+            await _terminate(proc)
+    return names
 
 
 @dataclass
@@ -63,11 +118,13 @@ class ProcessStart:
                 cwd=cwd_str,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                **_spawn_kwargs(),
             )
         except (OSError, ValueError) as e:
             return ToolResult(False, error=f"Could not start the process: {e}")
 
         _running_procs[name] = proc
+        _owners[name] = ctx.run_id
 
         # Wait a short time for initial output. The first readline must be kept,
         # not just awaited - discarding it swallows the line the caller wanted.
@@ -168,14 +225,9 @@ class ProcessStop:
             return ToolResult(False, error=(
                 f"Process '{name}' is not running. Use process_start first."))
 
-        proc = _running_procs[name]
-        try:
-            proc.kill()
-            await proc.wait()
-        except ProcessLookupError:
-            pass
-
-        del _running_procs[name]
+        proc = _running_procs.pop(name)
+        _owners.pop(name, None)
+        await _terminate(proc)
         return ToolResult(True, output=f"Process '{name}' has been stopped.", data={"name": name})
 
 
