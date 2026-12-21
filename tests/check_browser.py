@@ -51,6 +51,15 @@ async def check_pages_per_run() -> None:
         assert first.is_closed(), "replaced page was left open"
         other = await m.open(URL, "b")
 
+        # With two runs' pages open, a third run must not be handed either.
+        assert m._page("a") is second and m._page("b") is other
+        try:
+            m._page("c")
+        except RuntimeError as e:
+            assert "'c'" in str(e) and "browser_open" in str(e), str(e)
+        else:
+            raise AssertionError("run c was given another run's page")
+
         await m.close_page("a")
         assert second.is_closed(), "run a's page was not closed"
         assert "a" not in m._pages, "run a is still tracked"

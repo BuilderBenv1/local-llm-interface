@@ -60,8 +60,15 @@ class _BrowserManager:
         page = self._pages.get(key)
         if page is not None:
             return page
-        if self._pages:
+        if len(self._pages) == 1:
             return next(iter(self._pages.values()))
+        if self._pages:
+            # With several pages open, picking one means this run would click
+            # and type into a page another run is driving.
+            raise RuntimeError(
+                f"Run '{key}' has no browser page of its own, and "
+                f"{len(self._pages)} pages belong to other runs. "
+                f"Call browser_open first.")
         raise RuntimeError("Browser not started. Call BrowserOpen first.")
 
     async def open(self, url: str, key: str = "") -> Page:
