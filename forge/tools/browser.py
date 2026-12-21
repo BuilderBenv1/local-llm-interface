@@ -27,15 +27,20 @@ class _BrowserManager:
 
     async def _ensure_browser(self) -> tuple[Browser, BrowserContext]:
         """Lazily start the browser and create a context."""
-        if self._browser is None or self._context is None:
-            # The driver must outlive the launch. `async with async_playwright()`
-            # stops it on block exit, which closes the browser it just started,
-            # so every later call fails with "target closed".
-            if self._pw is None:
-                self._pw = await async_playwright().start()
-            self._browser = await self._pw.chromium.launch(headless=True)
-            self._context = await self._browser.new_context()
-        return self._browser, self._context
+        # Launching awaits, so without the lock two runs making their first
+        # browser call at once would each see no browser, each launch one, and
+        # the second would overwrite the first, which is then never closed.
+        async with self._lock:
+            if self._browser is None or self._context is None:
+                # The driver must outlive the launch. `async with
+                # async_playwright()` stops it on block exit, which closes the
+                # browser it just started, so every later call fails with
+                # "target closed".
+                if self._pw is None:
+                    self._pw = await async_playwright().start()
+                self._browser = await self._pw.chromium.launch(headless=True)
+                self._context = await self._browser.new_context()
+            return self._browser, self._context
 
     async def _close_browser(self) -> None:
         """Close the browser context and browser."""
@@ -64,8 +69,30 @@ class _BrowserManager:
         browser, context = await self._ensure_browser()
         page = await context.new_page()
         await page.goto(url)
+        # A run holds one page. The page it replaces is closed rather than
+        # dropped, or every open in a long run would leave a tab behind.
+        old = self._pages.get(key)
         self._pages[key] = page
+        if old is not None:
+            await self._close_quietly(old)
         return page
+
+    async def close_page(self, key: str) -> None:
+        """Close the page a run was using, leaving the browser up for other
+        runs. Called from the runner's teardown; a run that never opened a
+        page is a no-op."""
+        page = self._pages.pop(key, None)
+        if page is not None:
+            await self._close_quietly(page)
+
+    @staticmethod
+    async def _close_quietly(page: Page) -> None:
+        # The page may already be gone with its browser, and a failed close
+        # must not fail the run that is tearing down.
+        try:
+            await page.close()
+        except Exception:                                   # noqa: BLE001
+            pass
 
     async def click(self, selector: str, key: str = "") -> None:
         """Click an element by CSS selector."""

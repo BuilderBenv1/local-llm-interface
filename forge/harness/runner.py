@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -315,6 +316,11 @@ class Runner:
 
         await delegation.reap(self)
         await procs.reap(self.state.id)
+        # Playwright is optional, so the browser module is not imported here.
+        # If nothing has loaded it, no run can have opened a page to close.
+        browser = sys.modules.get("forge.tools.browser")
+        if browser is not None:
+            await browser.MANAGER.close_page(self.state.id)
         if self.state.status == "running":
             failed = [n for n in self.wf.nodes if n.status == "failed"]
             self.state.status = "failed" if failed else "done"
