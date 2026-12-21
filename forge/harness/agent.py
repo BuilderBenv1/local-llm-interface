@@ -344,12 +344,21 @@ async def run_agent(
         if forced and tools:
             messages.append({"role": "user", "content": NO_TOOLS_LEFT})
 
+        # Fakes and third-party engines may not implement info().
+        info = await engine.info(model) if hasattr(engine, "info") else None
+        caps = getattr(info, "capabilities", None) or ()
+        # Only the plain engine takes native tools. chat_call is moa.chat for
+        # moa models, whose signature differs, so those keep the fences.
+        plain = getattr(chat_call, "func", chat_call) is getattr(engine, "chat", None)
+        native = ([t.to_native_schema() for t in tools]
+                  if plain and tools and "tools" in caps else None)
         completion = await chat_call(
             model, messages,
             num_ctx=context_window,
             num_predict=max_output_tokens,
             temperature=temperature,
             on_text=on_text,
+            **({"tools": native} if native else {}),
         )
         result.prompt_tokens += completion.prompt_tokens
         result.output_tokens += completion.output_tokens
@@ -363,7 +372,16 @@ async def run_agent(
             visible = strip_tool_calls(reply)
             if visible:
                 control.partial = visible
-        call = None if forced else extract_tool_call(reply)
+        # Native tool_calls are {"name", "args"} dicts; the fenced parser
+        # returns a tuple. Normalise to the tuple the loop unpacks.
+        call = None
+        if not forced:
+            calls = getattr(completion, "tool_calls", None) or []
+            if calls:
+                first = calls[0]
+                call = (first.get("name", ""), first.get("args") or {})
+            else:
+                call = extract_tool_call(reply)
 
         if call is None and not forced and "```tool" in reply.lower() and nudges < 1:
             # It did emit a block, it just did not parse. Ending the node here
