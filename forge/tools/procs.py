@@ -69,14 +69,16 @@ class ProcessStart:
 
         _running_procs[name] = proc
 
-        # Wait a short time for initial output
+        # Wait a short time for initial output. The first readline must be kept,
+        # not just awaited - discarding it swallows the line the caller wanted.
+        initial_output = b""
         try:
-            await asyncio.wait_for(proc.stdout.readline(), timeout=0.5)
+            initial_output += await asyncio.wait_for(proc.stdout.readline(),
+                                                     timeout=0.5)
         except asyncio.TimeoutError:
             pass
 
         # Read up to ~40 lines of initial output
-        initial_output = b""
         try:
             while True:
                 line = await asyncio.wait_for(proc.stdout.readline(), timeout=0.1)
