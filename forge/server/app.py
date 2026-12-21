@@ -540,6 +540,17 @@ def create_app() -> FastAPI:
             c.think = bool(payload["think"])
         if "title" in payload:
             c.title = str(payload["title"])[:80]
+        if "workspace" in payload:
+            raw = payload["workspace"]
+            if not isinstance(raw, str):
+                raise HTTPException(400, "workspace must be a folder path.")
+            # Validated here, before anything is saved, so the tool jail is
+            # never built on a folder that does not exist. An empty string
+            # points the chat back at its own scratch folder.
+            try:
+                chatmod.set_workspace(c, raw)
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
         chatmod.save(c)
         return c.to_dict()
 

@@ -51,7 +51,8 @@ capability router. Python owns control flow; the model fills leaves.
 
 1. No secrets UI. Keys go through `forge mcp` or the keychain by hand.
 2. No triggers (cron, webhook, file-watch).
-3. Web UI chat cannot choose a folder; runs can.
+3. Web UI chat cannot choose a folder; runs can. The server takes one
+   (`PATCH /api/chats/{id}` with `workspace`), but the UI has no control.
 
 ## Built since the gaps above were listed
 
