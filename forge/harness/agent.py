@@ -349,8 +349,8 @@ async def run_agent(
         caps = getattr(info, "capabilities", None) or ()
         # Only the plain engine takes native tools. chat_call is moa.chat for
         # moa models, whose signature differs, so those keep the fences.
-        plain = getattr(chat_call, "func", chat_call) is getattr(engine, "chat", None)
-        native = ([t.to_native_schema() for t in tools]
+        plain = getattr(getattr(chat_call, "func", chat_call), "__self__", None) is engine
+        native = ([t.spec.to_native_schema() for t in tools]
                   if plain and tools and "tools" in caps else None)
         completion = await chat_call(
             model, messages,
