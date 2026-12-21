@@ -74,6 +74,19 @@ async def main() -> None:
         check("own run reaped", reaped == ["srv"], repr(reaped))
         check("server tree is gone", await listening(port, want=False))
 
+        # Server shutdown reaps with no run id: every owner, chats included.
+        for name, owner in (("run-proc", "run-1"), ("chat-proc", "chat-1")):
+            r = await tools["process_start"].run(
+                {"name": name, "command": f'"{sys.executable}" -c '
+                                          f'"import time; time.sleep(30)"'},
+                ToolContext(workspace=ws, run_id=owner))
+            check(f"{name} started", r.ok, r.error or "")
+        reaped = await procs.reap()
+        check("shutdown reaps all owners",
+              sorted(reaped) == ["chat-proc", "run-proc"], repr(reaped))
+        check("nothing left running", not procs._running_procs,
+              repr(list(procs._running_procs)))
+
 
 async def listening(port: int, want: bool) -> bool:
     """Poll for up to three seconds until the port is or is not accepting."""

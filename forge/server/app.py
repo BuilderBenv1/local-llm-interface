@@ -26,6 +26,7 @@ from forge.harness.runner import Runner
 from forge.llm import Engine
 from forge.routing import Router, RoutingStore
 from forge.routing import seed as routing_seed
+from forge.tools import procs
 from forge.tools.base import ToolContext
 from forge.tools.browser import MANAGER, build_browser_tools
 from forge.tools.registry import build_registry
@@ -125,6 +126,11 @@ def create_app() -> FastAPI:
             task.cancel()
         for entry in live.values():
             entry.runner.stop()
+        # Stopping a runner only asks it to stop, and its teardown may not run
+        # before the loop closes. Chats have no teardown at all. Reaping every
+        # owner here is what keeps a server started by either from outliving
+        # Forge.
+        await procs.reap()
         await MANAGER.close()
         await engine.aclose()
 
@@ -603,6 +609,11 @@ def create_app() -> FastAPI:
 
             async def work() -> None:
                 try:
+                    # The chat's processes are deliberately not reaped when
+                    # this turn ends. "Start the app so I can look at it" only
+                    # works if the server outlives the turn that started it;
+                    # later turns manage it with process_output and
+                    # process_stop, and server shutdown reaps it.
                     msg = await chatmod.send(
                         c, text, engine, tools, tool_ctx, model=model,
                         context_window=ctx_window, on_text=on_text,

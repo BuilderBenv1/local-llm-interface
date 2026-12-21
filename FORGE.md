@@ -63,8 +63,9 @@ capability router. Python owns control flow; the model fills leaves.
 
 ## Sharp edges
 
-- Processes a chat starts are not reaped. They are tagged with the chat id,
-  and nothing ends them until `process_stop` or the server exits.
+- Processes a chat starts live across turns by design: a chat asked to start
+  a dev server must leave it up for the user and for later turns. They end at
+  `process_stop` or when the Forge server shuts down, which reaps every owner.
 - A process tree survives a hard kill of the server. Reaping happens in
   teardown code, which a killed process never runs.
 - A browser call from a run with no page of its own falls back to the only
