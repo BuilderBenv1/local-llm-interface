@@ -121,6 +121,38 @@ python -m forge.cli check                 # what's installed and working
 python -m forge.cli run build-tool -i "goal=a CSV to JSON converter"
 ```
 
+## HTTP API
+
+The web UI talks to the server over these routes, all on 127.0.0.1.
+`tests/check_readme.py` fails if one listed here is missing from the app, so
+this list is also the contract.
+
+- **Runs** — `GET /api/runs`, `POST /api/runs`, `GET /api/runs/{run_id}`,
+  `POST /api/runs/{run_id}/resume`, `POST /api/runs/{run_id}/stop`,
+  `GET /api/runs/{run_id}/events`, `GET /api/runs/{run_id}/files`,
+  `GET /api/runs/{run_id}/file`, and `GET /api/runs/{run_id}/children` for
+  the delegation registry
+- **Chats** — `GET /api/chats`, `POST /api/chats`, `GET /api/chats/{cid}`,
+  `PATCH /api/chats/{cid}`, `DELETE /api/chats/{cid}`,
+  `POST /api/chats/{cid}/send`
+- **Workflows and library** — `GET /api/workflows`,
+  `GET /api/workflows/{wid}`, `PUT /api/workflows/{wid}`,
+  `POST /api/workflows/from-template`, `GET /api/templates`,
+  `GET /api/agents`, `POST /api/agents`, `GET /api/presets`,
+  `POST /api/presets`, `DELETE /api/presets/{pid}`, `GET /api/usage`,
+  `GET /api/suggestion/{wid}`
+- **Approvals** — `GET /api/approvals` lists queued writes;
+  `POST /api/approvals/{write_id}` with `{"decision": "approve"}` or
+  `"reject"` decides one
+- **Jobs** — `GET /api/jobs`, `POST /api/jobs`, `GET /api/jobs/{job_id}`,
+  `POST /api/jobs/{job_id}/run`, `PATCH /api/jobs/{job_id}`,
+  `DELETE /api/jobs/{job_id}`
+- **Peers** — `GET /api/peers`, `GET /api/peers/{agent}`
+- **Models and machine** — `GET /api/status`, `GET /api/hardware`,
+  `GET /api/discover`, `POST /api/discover`, `GET /api/profile`,
+  `POST /api/profile/purpose`, `POST /api/models/pull`,
+  `POST /api/models/remove`
+
 ## The guards, and why each one exists
 
 Every one of these was added because a real run failed without it — not from

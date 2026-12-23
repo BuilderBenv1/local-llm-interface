@@ -952,7 +952,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """Every command and its arguments. Separate from main so a check can
+    compare it with what the README advertises."""
     parser = argparse.ArgumentParser(prog="forge", description="Local agent runtime.")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1066,7 +1068,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--note", default="", help="note on the decision")
     ap.add_argument("--db", default="", help="alternate state database path")
 
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     if args.command == "run":
         return asyncio.run(cmd_run(args))
     if args.command == "chat":
