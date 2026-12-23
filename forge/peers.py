@@ -51,11 +51,23 @@ class PeerStore:
             "SELECT * FROM peer_messages WHERE to_agent = ? AND "
             "delivered_at IS NULL ORDER BY created_at, rowid", (to_agent,))]
 
-    def mark_delivered(self, msg_ids: list[str]) -> None:
-        self._db.executemany(
-            "UPDATE peer_messages SET delivered_at = CURRENT_TIMESTAMP "
-            "WHERE msg_id = ?", [(m,) for m in msg_ids])
+    def mark_delivered(self, msg_ids: list[str]) -> list[str]:
+        """Claim the messages for delivery and return the ids this call won.
+
+        The read in undelivered() and this write are separate statements, so
+        two nodes for one handle starting together can both read the same
+        rows. The `delivered_at IS NULL` condition makes the claim itself
+        the arbiter: only one UPDATE per message changes a row, and the
+        caller injects only what its own UPDATE changed."""
+        claimed = []
+        for msg_id in msg_ids:
+            cur = self._db.execute(
+                "UPDATE peer_messages SET delivered_at = CURRENT_TIMESTAMP "
+                "WHERE msg_id = ? AND delivered_at IS NULL", (msg_id,))
+            if cur.rowcount == 1:
+                claimed.append(msg_id)
         self._db.commit()
+        return claimed
 
     def thread(self, agent: str, limit: int = 100) -> list[dict]:
         """The canonical thread: everything this handle sent or received."""
@@ -81,9 +93,10 @@ def deliver(agent: str, path=None) -> list[dict]:
     store = PeerStore(path)
     try:
         inbox = store.undelivered(agent)
-        if inbox:
-            store.mark_delivered([m["msg_id"] for m in inbox])
-        return inbox
+        if not inbox:
+            return []
+        claimed = set(store.mark_delivered([m["msg_id"] for m in inbox]))
+        return [m for m in inbox if m["msg_id"] in claimed]
     finally:
         store.close()
 

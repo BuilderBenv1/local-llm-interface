@@ -10,10 +10,12 @@ What is pinned here, and why it matters:
     reply is queued for A and both threads show the whole exchange
   * replying to a message that does not exist is refused; so is messaging
     your own handle
+  * two nodes for one handle starting together inject each message once
 """
 import asyncio
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -155,6 +157,39 @@ check("planner's thread shows the exchange",
 handles = {h["agent"]: h for h in store.handles()}
 check("handles listing counts the waiting reply",
       handles["planner"]["waiting"] == 1, str(handles.get("planner")))
+
+print("\ntwo nodes for one handle start together")
+# Both deliveries read the inbox before either claims it, the interleaving
+# that let each inject the same messages. The barrier forces it every time.
+ids = [store.send(from_agent="planner", to_agent="analyst", body=f"m{i}")
+       for i in range(3)]
+barrier = threading.Barrier(2, timeout=10)
+real_undelivered = peers.PeerStore.undelivered
+
+
+def undelivered_then_wait(self, to_agent):
+    rows = real_undelivered(self, to_agent)
+    barrier.wait()
+    return rows
+
+
+peers.PeerStore.undelivered = undelivered_then_wait
+got = [None, None]
+
+
+def node(i):
+    got[i] = [m["msg_id"] for m in peers.deliver("analyst")]
+
+
+threads = [threading.Thread(target=node, args=(i,)) for i in range(2)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+peers.PeerStore.undelivered = real_undelivered
+injected = (got[0] or []) + (got[1] or [])
+check("each message injected once", sorted(injected) == sorted(ids),
+      f"first={got[0]} second={got[1]}")
 store.close()
 
 print("\nOK" if not fails else f"\n{len(fails)} FAILURES: {fails}")
