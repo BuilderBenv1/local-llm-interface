@@ -9,7 +9,7 @@ What is pinned here, and why it matters:
     B's node starts, gets the message injected, replies with reply_to; the
     reply is queued for A and both threads show the whole exchange
   * replying to a message that does not exist is refused; so is messaging
-    your own handle
+    your own handle, or a handle no agent answers to
   * two nodes for one handle starting together inject each message once
 """
 import asyncio
@@ -67,6 +67,10 @@ ghost = asyncio.run(tool.run({"to": "builder", "message": "re",
                               "reply_to": "nope"}, ctx))
 check("reply to a ghost refused", not ghost.ok
       and "No message" in ghost.error)
+typo = asyncio.run(tool.run({"to": "reviwer", "message": "hi"}, ctx))
+check("unknown handle refused", not typo.ok
+      and "'reviwer'" in typo.error and "reviewer" in typo.error
+      and peers.PeerStore().thread("reviwer") == [], typo.error or typo.output)
 
 print("\nend to end: a message crosses two agent nodes")
 

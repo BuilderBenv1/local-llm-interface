@@ -22,6 +22,10 @@ from typing import Any
 from forge import state
 from forge.tools.base import ToolContext, ToolResult, ToolSpec
 
+# The handle ask-mode chats send as. It is no library agent, but replies to
+# a chat's message must still be accepted.
+ASK = "ask"
+
 
 class PeerStore:
     def __init__(self, path=None):
@@ -139,10 +143,19 @@ class PeerSend:
         reply_to = str(args.get("reply_to", "")).strip() or None
         if not to_agent or not body:
             return ToolResult(False, error="peer_send needs to: and message:.")
-        sender = str(ctx.settings.get("agent") or "ask")
+        sender = str(ctx.settings.get("agent") or ASK)
         if to_agent == sender:
             return ToolResult(False, error="That is your own handle. Name "
                                            "the agent you want to reach.")
+        # Delivery happens when a node for the handle runs, so a handle no
+        # agent answers to is a message that never arrives. Refuse it here
+        # rather than report it sent.
+        from forge.library import load_agents
+        known = set(load_agents()[0])
+        if to_agent not in known and to_agent != ASK:
+            return ToolResult(False, error=(
+                f"No agent called '{to_agent}'. Available: "
+                f"{', '.join(sorted(known))}."))
         store = PeerStore(self._path)
         try:
             msg_id = store.send(from_agent=sender, to_agent=to_agent,
