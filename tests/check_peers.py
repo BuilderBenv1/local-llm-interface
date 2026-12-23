@@ -11,6 +11,7 @@ What is pinned here, and why it matters:
   * replying to a message that does not exist is refused; so is messaging
     your own handle, or a handle no agent answers to
   * two nodes for one handle starting together inject each message once
+  * threads are readable from `forge peers` and the API
 """
 import asyncio
 import sys
@@ -194,6 +195,48 @@ peers.PeerStore.undelivered = real_undelivered
 injected = (got[0] or []) + (got[1] or [])
 check("each message injected once", sorted(injected) == sorted(ids),
       f"first={got[0]} second={got[1]}")
+
+print("\nthreads are readable from the CLI and the API")
+import contextlib                                                  # noqa: E402
+import io                                                          # noqa: E402
+
+import httpx                                                       # noqa: E402
+
+from forge.cli import main as forge_main                           # noqa: E402
+from forge.server.app import create_app                            # noqa: E402
+
+
+def cli(argv):
+    """The CLI in-process. argparse exits on an unknown command, and that
+    must fail the case rather than end the script."""
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            code = forge_main(argv)
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+    return code, out.getvalue()
+
+
+code, out = cli(["peers"])
+check("cli lists handles", code == 0 and "reviewer" in out, out[:80])
+code, out = cli(["peers", "reviewer"])
+check("cli shows a thread", code == 0 and "Check stand 4" in out, out[:80])
+
+
+async def through_api():
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport,
+                                 base_url="http://forge") as client:
+        return ((await client.get("/api/peers")).json(),
+                (await client.get("/api/peers/reviewer")).json())
+
+api_handles, api_thread = asyncio.run(through_api())
+check("api lists handles", isinstance(api_handles, list)
+      and any(h["agent"] == "reviewer" for h in api_handles))
+check("api shows a thread", isinstance(api_thread, list)
+      and any(m["body"] == "Check stand 4" for m in api_thread))
+
 store.close()
 
 print("\nOK" if not fails else f"\n{len(fails)} FAILURES: {fails}")
