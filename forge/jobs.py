@@ -322,3 +322,26 @@ async def execute(store: JobStore, job: dict, engine, *,
         store.set_last_hash(job["job_id"], runner.observed_hash)
     return {"job_run_id": job_run_id, "run_id": run_id, "status": status,
             "final_output": final}
+
+
+async def tick(store: JobStore, engine, **execute_kwargs) -> list[dict]:
+    """One pass over whatever is due: claim, then run. Shared by `forge jobs
+    tick` and the server's due-job loop, so the two schedule identically.
+
+    The claim advances the schedule BEFORE the run, so a crash mid-run cannot
+    make a scheduler spin on the same job. A job that raises before its
+    harness starts (a workflow that will not load) is still recorded as a
+    failed run, so the attempt shows in its history.
+    """
+    results = []
+    for job in store.due():
+        store.claim(job["job_id"])
+        try:
+            result = await execute(store, job, engine, **execute_kwargs)
+        except Exception as e:                                  # noqa: BLE001
+            run_row = store.start_run(job["job_id"], "")
+            store.finish_run(run_row, status="failed", error=str(e))
+            result = {"job_run_id": run_row, "run_id": "", "status": "failed",
+                      "final_output": "", "error": str(e)}
+        results.append({"job": job, **result})
+    return results

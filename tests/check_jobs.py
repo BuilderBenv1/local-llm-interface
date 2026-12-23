@@ -9,6 +9,9 @@ What is pinned here, and why it matters:
     a no-change run; a changed one runs and advances the stored hash -
     which only ever moves on a run that actually reported
   * bad schedules and bad memory JSON are refused with usable errors
+  * jobs are reachable: `forge jobs` adds and lists them, tick runs what is
+    due and records a job that cannot start, and the server's due-job loop
+    starts with the app and is cancelled at shutdown
 """
 import asyncio
 import sys
@@ -201,6 +204,66 @@ try:
     check("unknown job refused", False)
 except KeyError:
     check("unknown job refused", True)
+
+print("\nthe entry points: CLI, tick, and the server loop")
+import contextlib                                                  # noqa: E402
+import io                                                          # noqa: E402
+
+from forge.cli import main as forge_main                           # noqa: E402
+from forge.server.app import create_app                            # noqa: E402
+
+
+def cli(argv):
+    """The CLI in-process. argparse exits on an unknown command, and that
+    must fail the case rather than end the script."""
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            code = forge_main(argv)
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+    return code, out.getvalue()
+
+
+# Everything defined above is long overdue by the real clock, so it is
+# switched off before anything that ticks for real.
+for job in store.jobs():
+    store.set_enabled(job["job_id"], False)
+code, out = cli(["jobs", "add", "--workflow", "remember", "--every", "30m",
+                 "--name", "from-cli"])
+added = [j for j in store.jobs() if j["name"] == "from-cli"]
+check("cli adds a job", code == 0 and len(added) == 1
+      and added[0]["every_seconds"] == 1800, out)
+code, out = cli(["jobs", "list"])
+check("cli lists it", code == 0 and "from-cli" in out, out[:80])
+for job in added:
+    store.set_enabled(job["job_id"], False)
+
+tick_store = jobsmod.JobStore(tmp / "tick.db")
+broken = tick_store.add(name="broken", workflow_id="no-such-workflow",
+                        model="fake-model", every_seconds=60, now=0.0)
+ticked = asyncio.run(jobsmod.tick(tick_store, FakeEngine([]),
+                                  workflows_dir=wf_dir, runs_dir=tmp / "runs"))
+runs = tick_store.runs(broken)
+check("tick runs what is due", [r["job"]["job_id"] for r in ticked] == [broken])
+check("a job that cannot start is recorded", len(runs) == 1
+      and runs[0]["status"] == "failed" and runs[0]["error"], str(runs))
+check("and claimed, so it is not due again", tick_store.due() == [])
+tick_store.close()
+
+
+async def lifespan():
+    # Nothing is awaited inside, so both loops are cancelled before their
+    # first step and never reach Ollama or the network.
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        loop = getattr(app.state, "job_loop", None)
+    return loop
+
+job_loop = asyncio.run(lifespan())
+check("startup starts the job loop", job_loop is not None)
+check("shutdown cancels the job loop",
+      job_loop is not None and job_loop.cancelled())
 
 store.close()
 print("\nOK" if not fails else f"\n{len(fails)} FAILURES: {fails}")

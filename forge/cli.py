@@ -604,6 +604,130 @@ async def cmd_routing(args: argparse.Namespace) -> int:
     return 1
 
 
+async def cmd_jobs(args: argparse.Namespace) -> int:
+    """Scheduled jobs: define, inspect, run and tick."""
+    from forge import jobs as jobsmod
+    store = jobsmod.JobStore(args.db or None)
+    try:
+        if args.action == "add":
+            if not args.workflow:
+                print(f"{RED}--workflow names the workflow to schedule.{RESET}")
+                return 1
+            inputs = {}
+            for pair in args.input or []:
+                key, _, value = pair.partition("=")
+                inputs[key.strip()] = value.strip()
+            try:
+                job_id = store.add(
+                    name=args.name or args.workflow,
+                    workflow_id=args.workflow, inputs=inputs,
+                    model=args.model or "",
+                    every_seconds=(jobsmod.parse_every(args.every)
+                                   if args.every else None),
+                    at_time=args.at or None,
+                    continuity=args.continuity, monitor=args.monitor)
+            except ValueError as e:
+                print(f"{RED}{e.args[0]}{RESET}")
+                return 1
+            schedule = args.every or f"daily at {args.at}"
+            print(f"{GREEN}Scheduled.{RESET} {args.name or args.workflow} "
+                  f"every {schedule} · id {job_id}")
+            return 0
+
+        if args.action == "list":
+            rows = store.jobs()
+            if not rows:
+                print(f"{DIM}No jobs. 'forge jobs add --workflow <id> "
+                      f"--every 30m' schedules one.{RESET}")
+                return 0
+            for j in rows:
+                mark = GREEN + "●" if j["enabled"] else DIM + "●"
+                schedule = (f"every {j['every_seconds']}s"
+                            if j["every_seconds"] else f"daily {j['at_time']}")
+                flags = "".join([" continuity" if j["continuity"] else "",
+                                 " monitor" if j["monitor"] else ""])
+                recent = store.runs(j["job_id"], limit=1)
+                last = f" · last {recent[0]['status']}" if recent else ""
+                print(f"  {mark}{RESET} {BOLD}{j['name']}{RESET}  "
+                      f"{DIM}{j['workflow_id']} · {schedule}{flags}{last} · "
+                      f"id {j['job_id']}{RESET}")
+            return 0
+
+        if args.action == "tick":
+            # One pass over whatever is due: the headless scheduler, for
+            # machines that run Forge from cron rather than the server.
+            if not store.due():
+                print(f"{DIM}Nothing is due.{RESET}")
+                return 0
+            engine = Engine()
+            try:
+                for r in await jobsmod.tick(store, engine):
+                    colour = RED if r["status"] == "failed" else ""
+                    detail = f": {r['error']}" if r.get("error") else ""
+                    print(f"  {colour}{r['job']['name']}: {r['status']}"
+                          f"{detail}{RESET}")
+            finally:
+                await engine.aclose()
+            return 0
+
+        if not args.id:
+            print(f"{RED}--id names the job.{RESET}")
+            return 1
+
+        if args.action == "show":
+            job = store.get(args.id)
+            if job is None:
+                print(f"{RED}No job '{args.id}'.{RESET}")
+                return 1
+            print(f"\n{BOLD}{job['name']}{RESET}  {DIM}{job['workflow_id']}"
+                  f"{RESET}\n{DIM}memory:{RESET} {job['memory']}")
+            if job["notepad"]:
+                print(f"{DIM}notepad:{RESET}\n{job['notepad'].rstrip()}")
+            for r in store.runs(args.id, limit=8):
+                colour = {"done": GREEN, "no_change": DIM,
+                          "failed": RED}.get(r["status"], YELLOW)
+                extra = f" · {r['error']}" if r["error"] else ""
+                print(f"  {colour}{r['status']:<10}{RESET} "
+                      f"{DIM}{r['started_at']}{extra}{RESET}")
+            return 0
+
+        if args.action == "run":
+            job = store.get(args.id)
+            if job is None:
+                print(f"{RED}No job '{args.id}'.{RESET}")
+                return 1
+            engine = Engine()
+            try:
+                result = await jobsmod.execute(store, job, engine)
+            finally:
+                await engine.aclose()
+            colour = {"done": GREEN, "no_change": DIM}.get(result["status"], RED)
+            print(f"{colour}{result['status']}{RESET}  "
+                  f"{DIM}run {result['run_id']}{RESET}")
+            if result["final_output"]:
+                print(result["final_output"][:2000])
+            return 0 if result["status"] in ("done", "no_change") else 1
+
+        if args.action == "enable":
+            store.set_enabled(args.id, True)
+            print("Enabled.")
+            return 0
+        if args.action == "disable":
+            store.set_enabled(args.id, False)
+            print("Disabled. The definition and history are kept.")
+            return 0
+        if args.action == "remove":
+            store.remove(args.id)
+            print("Removed. Run history is kept.")
+            return 0
+        return 1
+    except KeyError as e:
+        print(f"{RED}{e.args[0]}{RESET}")
+        return 1
+    finally:
+        store.close()
+
+
 def cmd_approvals(args: argparse.Namespace) -> int:
     """Agent writes to protected files, held for a person: list the queue,
     show one diff, approve (which applies it) or reject."""
@@ -715,6 +839,24 @@ def main(argv: list[str] | None = None) -> int:
     rt.add_argument("--note", default="", help="reviewer note on a decision")
     rt.add_argument("--db", default="", help="alternate routing database path")
 
+    jb = sub.add_parser("jobs", help="Scheduled workflow runs that learn "
+                                     "between runs.")
+    jb.add_argument("action", choices=["add", "list", "show", "run", "tick",
+                                       "enable", "disable", "remove"])
+    jb.add_argument("--workflow", default="", help="workflow id to schedule")
+    jb.add_argument("--name", default="", help="job name")
+    jb.add_argument("--every", default="", help="interval: 45s, 30m, 2h, 1d")
+    jb.add_argument("--at", default="", help="daily time, HH:MM local")
+    jb.add_argument("--input", "-i", action="append", metavar="KEY=VALUE")
+    jb.add_argument("--model", "-m", default="",
+                    help="model, 'auto' for capability routing")
+    jb.add_argument("--continuity", action="store_true",
+                    help="inject the previous run's final output")
+    jb.add_argument("--monitor", action="store_true",
+                    help="skip the LLM when the observed input is unchanged")
+    jb.add_argument("--id", default="", help="job id")
+    jb.add_argument("--db", default="", help="alternate state database path")
+
     ap = sub.add_parser("approvals",
                         help="Agent writes to protected files, held for you.")
     ap.add_argument("write_id", nargs="?", default="",
@@ -741,6 +883,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_validate(args)
     if args.command == "routing":
         return asyncio.run(cmd_routing(args))
+    if args.command == "jobs":
+        return asyncio.run(cmd_jobs(args))
     if args.command == "approvals":
         return cmd_approvals(args)
     return 1
