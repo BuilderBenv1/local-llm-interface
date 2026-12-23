@@ -450,9 +450,13 @@ class Runner:
             raise RuntimeError("No model is configured for this step.")
 
         task = self.resolve(node, node.prompt)
-        # Peer messages addressed to this agent handle: injected the moment
-        # a node for the handle starts, and marked delivered right here -
-        # the send persisted long before, so a crash cannot lose the message.
+        # Peer messages addressed to this agent handle, injected the moment a
+        # node for the handle starts. Delivery is at most once: the messages
+        # are marked delivered here, before run_agent, so a node that then
+        # dies on a model error has consumed them without any model seeing
+        # them. The row itself survives and stays readable in the thread.
+        # The intended order is to mark them when the node completes, which
+        # makes delivery at least once.
         inbox = peers.deliver(definition.name)
         if inbox:
             task = peers.render_inbox(inbox) + "\n\n" + task

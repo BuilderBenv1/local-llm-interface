@@ -74,3 +74,7 @@ capability router. Python owns control flow; the model fills leaves.
 - `_reindent` re-derives indentation for an edit that would not otherwise
   parse. A block written entirely at column 0 gives it no indent hints, so a
   dedent with no closing keyword inside one cannot be seen.
+- Peer delivery is at most once. Messages are marked delivered when a node
+  for the handle starts, before its model runs, so a node that fails on a
+  model error has consumed them unseen. The rows survive in the thread.
+  Marking at node completion would make it at least once.
