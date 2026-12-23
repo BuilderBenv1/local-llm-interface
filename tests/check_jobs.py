@@ -3,6 +3,7 @@
 What is pinned here, and why it matters:
   * schedules are data: due/claim advance deterministically, and claiming
     happens before running so a crash cannot cause a spin
+  * two schedulers claiming the same due job at once: exactly one wins
   * {{memory}} and {{previous_output}} reach the agent's prompt, and the
     update_memory / append_notepad tools persist to the job row
   * monitor mode: an unchanged observation SKIPS the LLM entirely and logs
@@ -250,6 +251,47 @@ check("a job that cannot start is recorded", len(runs) == 1
       and runs[0]["status"] == "failed" and runs[0]["error"], str(runs))
 check("and claimed, so it is not due again", tick_store.due() == [])
 tick_store.close()
+
+print("\ntwo schedulers claim the same job at once")
+# Both read the job before either writes, the interleaving that let both
+# advance it and both run it. The barrier forces it every time.
+import threading                                                   # noqa: E402
+
+race_db = tmp / "race.db"
+setup = jobsmod.JobStore(race_db)
+racing = setup.add(name="race", workflow_id="remember", model="fake-model",
+                   every_seconds=60, now=0.0)
+setup.close()
+barrier = threading.Barrier(2, timeout=10)
+real_get = jobsmod.JobStore.get
+
+
+def get_then_wait(self, job_id):
+    row = real_get(self, job_id)
+    barrier.wait()
+    return row
+
+
+jobsmod.JobStore.get = get_then_wait
+won = [None, None]
+
+
+def scheduler(i):
+    s = jobsmod.JobStore(race_db)
+    try:
+        won[i] = s.claim(racing)
+    finally:
+        s.close()
+
+
+threads = [threading.Thread(target=scheduler, args=(i,)) for i in range(2)]
+for th in threads:
+    th.start()
+for th in threads:
+    th.join()
+jobsmod.JobStore.get = real_get
+check("exactly one scheduler wins", sorted(won, key=str) == [False, True],
+      str(won))
 
 
 async def lifespan():

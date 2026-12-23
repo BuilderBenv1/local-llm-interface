@@ -122,9 +122,15 @@ class JobStore:
             "next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at",
             (now,))]
 
-    def claim(self, job_id: str, now: float | None = None) -> None:
+    def claim(self, job_id: str, now: float | None = None) -> bool:
         """Advance the schedule BEFORE running, so a crash mid-run cannot
-        make the scheduler spin on the same job."""
+        make the scheduler spin on the same job. Returns whether this caller
+        won the job.
+
+        Two schedulers, or the server loop and `forge jobs tick`, can both
+        see a job as due. The update only lands if next_run_at still holds
+        the value this caller read, so exactly one of them advances it, and
+        only that one runs the job."""
         job = self.get(job_id)
         if job is None:
             raise KeyError(f"No job '{job_id}'.")
@@ -132,8 +138,13 @@ class JobStore:
         next_run = (now + job["every_seconds"]
                     if job["every_seconds"] is not None
                     else _next_at(job["at_time"], now))
-        self._touch(job_id, "last_run_at = ?, next_run_at = ?",
-                    (now, next_run))
+        cur = self._db.execute(
+            "UPDATE scheduled_jobs SET last_run_at = ?, next_run_at = ?, "
+            "updated_at = CURRENT_TIMESTAMP "
+            "WHERE job_id = ? AND next_run_at IS ?",
+            (now, next_run, job_id, job["next_run_at"]))
+        self._db.commit()
+        return cur.rowcount == 1
 
     # ----------------------------------------------------------- learning --
     def set_memory(self, job_id: str, memory: str) -> None:
@@ -329,13 +340,15 @@ async def tick(store: JobStore, engine, **execute_kwargs) -> list[dict]:
     tick` and the server's due-job loop, so the two schedule identically.
 
     The claim advances the schedule BEFORE the run, so a crash mid-run cannot
-    make a scheduler spin on the same job. A job that raises before its
+    make a scheduler spin on the same job, and a job another scheduler has
+    already claimed is left to it. A job that raises before its
     harness starts (a workflow that will not load) is still recorded as a
     failed run, so the attempt shows in its history.
     """
     results = []
     for job in store.due():
-        store.claim(job["job_id"])
+        if not store.claim(job["job_id"]):
+            continue            # another scheduler claimed it first
         try:
             result = await execute(store, job, engine, **execute_kwargs)
         except Exception as e:                                  # noqa: BLE001
