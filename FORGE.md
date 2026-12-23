@@ -39,6 +39,9 @@ capability router. Python owns control flow; the model fills leaves.
 - Schema changes are additive only - `~/.forge/routing.db` migrates in place.
 - A new transport is one adapter module plus one `ADAPTER_SEEDS` entry.
 - Update the README when behaviour changes; it is the only map.
+- A command or route the README names must exist: `tests/check_readme.py`
+  reads the names from the README and fails on any the parser or app lacks.
+  Removing one means removing it from the README in the same change.
 - Never remove a guard to make a test pass. Explain it or fix the cause.
 
 ## Layout
@@ -78,3 +81,12 @@ capability router. Python owns control flow; the model fills leaves.
   for the handle starts, before its model runs, so a node that fails on a
   model error has consumed them unseen. The rows survive in the thread.
   Marking at node completion would make it at least once.
+- A job whose workflow will not load is recorded as a failed run when the
+  scheduler ticks, but `forge jobs run` and `POST /api/jobs/{job_id}/run`
+  raise without writing a run record.
+- Job run ids are second-resolution timestamps, made unique only by checking
+  the run folder. Inside one server process a job run can share its id with
+  a web run, and that id is what owns processes and browser pages.
+- The rewrite that dropped the jobs, peers, approvals and moa entry points
+  also took MoA out of `GET /api/status` and out of web chat's model check.
+  Mixtures still run from workflows; the web UI does not offer them.
