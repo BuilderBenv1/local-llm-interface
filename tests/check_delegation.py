@@ -233,6 +233,26 @@ async def main():
     store.close()
 
 
+
+async def through_api():
+    """The registry is readable per run from the API."""
+    import httpx
+
+    from forge.server.app import create_app
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport,
+                                 base_url="http://forge") as client:
+        rows = (await client.get("/api/runs/parent-run/children")).json()
+        none = (await client.get("/api/runs/no-such-run/children")).json()
+    print("\nthe registry from the API")
+    check("api lists the run's children", isinstance(rows, list)
+          and len(rows) >= 5
+          and all(r["parent_run_id"] == "parent-run" for r in rows),
+          str(rows)[:80])
+    check("api lists nothing for another run", none == [], str(none)[:80])
+
+
 asyncio.run(main())
+asyncio.run(through_api())
 print("\nOK" if not fails else f"\n{len(fails)} FAILURES: {fails}")
 sys.exit(1 if fails else 0)

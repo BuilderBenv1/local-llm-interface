@@ -484,6 +484,16 @@ def create_app() -> FastAPI:
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
 
+    @app.get("/api/runs/{run_id}/children")
+    async def run_children(run_id: str) -> list[dict]:
+        """The durable delegation registry for one run."""
+        from forge.delegation import ChildStore
+        store = ChildStore()
+        try:
+            return store.for_parent(run_id)
+        finally:
+            store.close()
+
     @app.get("/api/runs/{run_id}/files")
     async def run_files(run_id: str) -> list[dict]:
         ws = _workspace_of(_run_dir(run_id))
