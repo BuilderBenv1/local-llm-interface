@@ -118,5 +118,37 @@ check("overridable set stays honest",
                       "supports_thinking", "cost_in_per_mtok",
                       "cost_out_per_mtok", "cost_per_call"})
 
+print("\nforge routing override and overrides")
+import contextlib                                                  # noqa: E402
+import io                                                          # noqa: E402
+
+from forge.cli import main as forge_main                           # noqa: E402
+
+
+def cli(argv):
+    """The CLI in-process. argparse exits on an unknown command, and that
+    must fail the case rather than end the script."""
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            code = forge_main(argv)
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+    return code, out.getvalue()
+
+
+code, out = cli(["routing", "override", "--engine", "test:model",
+                 "--set", "context_window=65536", "--db", str(tmp)])
+check("cli saves an override", code == 0
+      and RoutingStore(tmp).override_patches().get("test:model", {})
+      .get("context_window") == 65536, out[:80])
+code, out = cli(["routing", "overrides", "--db", str(tmp)])
+check("cli lists overrides", code == 0 and "test:model" in out
+      and "context_window=65536" in out, out[:80])
+code, out = cli(["routing", "override", "--engine", "test:model", "--clear",
+                 "--db", str(tmp)])
+check("cli clears it", code == 0
+      and "test:model" not in RoutingStore(tmp).override_patches(), out[:80])
+
 print("\nOK" if not fails else f"\n{len(fails)} FAILURES: {fails}")
 sys.exit(1 if fails else 0)

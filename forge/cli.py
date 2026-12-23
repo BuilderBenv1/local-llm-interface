@@ -442,12 +442,71 @@ async def cmd_routing(args: argparse.Namespace) -> int:
         if not rows:
             print(f"{DIM}No engines registered. Run: forge routing seed{RESET}")
             return 0
+        patches = store.override_patches()
         for r in rows:
             mark = {"enabled": GREEN + "●", "disabled": YELLOW + "●",
                     "deprecated": DIM + "●"}[r.status] + RESET
+            patched = (f" · {YELLOW}overridden:{RESET}{DIM} "
+                       + ", ".join(sorted(patches[r.engine_id]))
+                       if r.engine_id in patches else "")
             print(f"  {mark} {BOLD}{r.engine_id}{RESET}  "
                   f"{DIM}{r.adapter} · ctx {r.context_window:,} · {r.status}"
-                  f"{' → ' + r.replaced_by if r.replaced_by else ''}{RESET}")
+                  f"{' → ' + r.replaced_by if r.replaced_by else ''}"
+                  f"{patched}{RESET}")
+        return 0
+
+    if args.action == "override":
+        if not args.engine:
+            print(f"{RED}--engine names the engine to patch.{RESET}")
+            return 1
+        if args.clear:
+            try:
+                store.clear_override(args.engine)
+            except KeyError as e:
+                print(f"{RED}{e.args[0]}{RESET}")
+                return 1
+            print(f"Cleared. '{args.engine}' is back on discovered metadata.")
+            return 0
+        int_fields = {"context_window", "max_output_tokens",
+                      "supports_tools", "supports_thinking"}
+        fields: dict = {}
+        for pair in args.set or []:
+            key, eq, value = pair.partition("=")
+            key = key.strip()
+            if not eq or not value.strip():
+                print(f"{RED}--set takes field=value, got '{pair}'.{RESET}")
+                return 1
+            value = value.strip()
+            if key in int_fields:
+                fields[key] = int({"true": 1, "false": 0}.get(value.lower(),
+                                                              value))
+            else:
+                fields[key] = float(value)
+        try:
+            store.set_override(args.engine, note=args.note, **fields)
+        except ValueError as e:
+            print(f"{RED}{e.args[0]}{RESET}")
+            return 1
+        patch = store.override_patches().get(args.engine, {})
+        shown = ", ".join(f"{k}={v}" for k, v in sorted(patch.items()))
+        print(f"{GREEN}Override saved.{RESET} {args.engine}: {shown}")
+        print(f"{DIM}Applied last, on every read - a re-seed cannot undo it. "
+              f"'forge routing override --engine {args.engine} --clear' "
+              f"removes it.{RESET}")
+        return 0
+
+    if args.action == "overrides":
+        rows = store.overrides()
+        if not rows:
+            print(f"{DIM}No overrides. 'forge routing override --engine <id> "
+                  f"--set field=value' creates one.{RESET}")
+            return 0
+        from forge.routing.store import OVERRIDABLE
+        for r in rows:
+            shown = ", ".join(f"{k}={r[k]}" for k in sorted(OVERRIDABLE)
+                              if r[k] is not None)
+            note = f" · {r['note']}" if r["note"] else ""
+            print(f"  {BOLD}{r['engine_id']}{RESET}  {DIM}{shown}{note}{RESET}")
         return 0
 
     if args.action == "explain":
@@ -935,7 +994,13 @@ def main(argv: list[str] | None = None) -> int:
     rt.add_argument("action", choices=[
         "seed", "engines", "explain", "failures",
         "gaps", "discover", "rejections", "stage", "bench",
-        "proposals", "approve", "decline", "discard"])
+        "proposals", "approve", "decline", "discard",
+        "override", "overrides"])
+    rt.add_argument("--engine", default="", help="engine id to patch")
+    rt.add_argument("--set", action="append", metavar="FIELD=VALUE",
+                    help="metadata field to override (repeatable)")
+    rt.add_argument("--clear", action="store_true",
+                    help="remove the override for --engine")
     rt.add_argument("--task-type", default="general")
     rt.add_argument("--complexity", default="medium",
                     help="low, medium, high, or a number 0..1")
