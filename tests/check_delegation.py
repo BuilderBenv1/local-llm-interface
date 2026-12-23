@@ -214,8 +214,20 @@ async def main():
         {"agent": "gatekeeper", "task": "Wait forever."}, ctx)
     child_orphan = started.data["child_id"]
     await asyncio.sleep(0.05)
-    await delegation.reap(runner)
+    # The child is blocked in a tool call, so the stop flag alone never
+    # reaches it: only cancelling the task ends it. Bounded, so a reap that
+    # merely asks it to stop fails here instead of hanging the suite. Not
+    # wait_for: its timeout cancels reap, which passes the cancel on to the
+    # child and so does the very thing under test.
+    reaping = asyncio.create_task(delegation.reap(runner))
+    done, _ = await asyncio.wait({reaping}, timeout=5)
+    reaped = reaping in done
+    if not reaped:
+        gates["e"].set()                  # let the child finish so reap can
+        await reaping
     row = store.get(child_orphan)
+    check("orphan cancelled, not just asked", reaped
+          and runner.children[child_orphan].task.done())
     check("orphan stopped and recorded", row["status"] == "stopped"
           and row["error"] == "parent run ended")
     store.close()

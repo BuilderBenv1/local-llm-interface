@@ -12,7 +12,7 @@ from typing import Any
 
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page
 
-from forge.tools.base import ToolContext, ToolResult, ToolSpec
+from forge.tools.base import ToolContext, ToolResult, ToolSpec, owned_by
 
 
 class _BrowserManager:
@@ -79,12 +79,11 @@ class _BrowserManager:
         return page
 
     async def close_page(self, key: str) -> None:
-        """Close the page a run was using, leaving the browser up for other
-        runs. Called from the runner's teardown; a run that never opened a
-        page is a no-op."""
-        page = self._pages.pop(key, None)
-        if page is not None:
-            await self._close_quietly(page)
+        """Close the pages a run and its delegated children were using,
+        leaving the browser up for other runs. Called from the runner's
+        teardown; a run that never opened a page is a no-op."""
+        for owner in [k for k in self._pages if owned_by(k, key)]:
+            await self._close_quietly(self._pages.pop(owner))
 
     @staticmethod
     async def _close_quietly(page: Page) -> None:

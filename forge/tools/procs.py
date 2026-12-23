@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from forge.tools.base import ToolContext, ToolResult, ToolSpec, safe_path
+from forge.tools.base import ToolContext, ToolResult, ToolSpec, owned_by, safe_path
 from forge.tools.shell import DEFAULT_ALLOWLIST, prepare
 
 
@@ -67,11 +67,12 @@ async def _terminate(proc: asyncio.subprocess.Process) -> None:
 
 
 async def reap(run_id: str | None = None) -> list[str]:
-    """Terminate every process the run started, or every process at all when
-    run_id is None. Called from the runner's teardown so a run that ends or is
-    stopped does not leave a server behind. Returns the names it stopped."""
+    """Terminate every process the run or its delegated children started, or
+    every process at all when run_id is None. Called from the runner's teardown
+    so a run that ends or is stopped does not leave a server behind. Returns
+    the names it stopped."""
     names = [n for n in list(_running_procs)
-             if run_id is None or _owners.get(n) == run_id]
+             if run_id is None or owned_by(_owners.get(n, ""), run_id)]
     for name in names:
         proc = _running_procs.pop(name, None)
         _owners.pop(name, None)

@@ -125,6 +125,13 @@ class ToolRegistry:
         return sorted(self._tools)
 
 
+def owned_by(owner: str, run_id: str) -> bool:
+    """Whether a resource filed under owner belongs to run_id. A delegated
+    child works under "<run>/child/<id>", so what it starts belongs to the
+    run that spawned it and goes when that run is cleaned up."""
+    return owner == run_id or owner.startswith(run_id + "/child/")
+
+
 def safe_path(workspace: Path, candidate: str) -> Path:
     """Resolve a path and refuse anything outside the workspace.
 

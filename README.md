@@ -153,7 +153,8 @@ first principles.
 - **A stopped process takes its children with it.** Commands run under a
   shell, and killing only the shell left `python -m http.server` serving
   after its run had ended. Processes are killed as a tree, and a run's
-  processes and browser page are closed when the run ends.
+  processes and browser pages, its delegated children's included, are
+  closed when the run ends.
 
 ## Not built yet
 

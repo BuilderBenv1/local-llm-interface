@@ -75,6 +75,12 @@ async def check_pages_per_run() -> None:
         assert m._browser is not None and m._browser.is_connected(), \
             "closing a page took the browser down"
 
+        # A delegated child's page belongs to the run that spawned it.
+        kid = await m.open(URL, "b/child/x")
+        await m.close_page("b")
+        assert other.is_closed() and kid.is_closed(), \
+            "run b's child page was left open"
+
         await m.close_page("never-opened")
     finally:
         await m.close()

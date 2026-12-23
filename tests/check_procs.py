@@ -136,6 +136,19 @@ async def main() -> None:
         check("own run reaped", reaped == ["srv"], repr(reaped))
         check("server tree is gone", await listening(port, want=False))
 
+        # A delegated child files its processes under "<run>/child/<id>", and
+        # they belong to the run that spawned it. A run whose id merely starts
+        # the same way is a different run and keeps its own.
+        sleeper = f'"{sys.executable}" -c "import time; time.sleep(30)"'
+        for name, owner in (("kid", "t/child/abc"), ("cousin", "t2")):
+            await tools["process_start"].run(
+                {"name": name, "command": sleeper},
+                ToolContext(workspace=ws, run_id=owner))
+        reaped = await procs.reap("t")
+        check("child's process reaped", reaped == ["kid"]
+              and "cousin" in procs._running_procs, repr(reaped))
+        await procs.reap("t2")
+
         # Server shutdown reaps with no run id: every owner, chats included.
         for name, owner in (("run-proc", "run-1"), ("chat-proc", "chat-2")):
             r = await tools["process_start"].run(

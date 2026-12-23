@@ -27,7 +27,8 @@ capability router. Python owns control flow; the model fills leaves.
   process group on POSIX. Commands run under a shell, so killing the handle
   kills only the shell; the child keeps running, and `proc.wait()` never
   returns because the child still holds the output pipe.
-- A run's background processes and its browser page are closed at run end.
+- A run's background processes and browser pages are closed at run end,
+  including those its delegated children opened under `<run>/child/<id>`.
   The browser itself stays up for other runs.
 
 ## Rules for changes
