@@ -267,6 +267,31 @@ try:
 finally:
     claude_code.available, kimimod.available = real_claude, real_kimi
 
+print("\nforge moa shows the mixtures and their calls")
+import contextlib                                                  # noqa: E402
+import io                                                          # noqa: E402
+
+from forge.cli import main as forge_main                           # noqa: E402
+
+
+def cli(argv):
+    """The CLI in-process. argparse exits on an unknown command, and that
+    must fail the case rather than end the script."""
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            code = forge_main(argv)
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+    return code, out.getvalue()
+
+
+code, out = cli(["moa", "list", "--db", str(DB)])
+check("cli lists the mixture", code == 0 and "moa:mix" in out, out[:80])
+code, out = cli(["moa", "calls", "--db", str(DB)])
+check("cli shows the call breakdown", code == 0 and "moa:mix" in out
+      and "aggregator" in out and "reference" in out, out[:120])
+
 store.close()
 print("\nOK" if not fails else f"\n{len(fails)} FAILURES: {fails}")
 sys.exit(1 if fails else 0)
